@@ -1,8 +1,8 @@
 # Vaultwarden on Cloudflare Workers
 
-A complete port of [Vaultwarden](https://github.com/dani-garcia/vaultwarden) (alternative Bitwarden server) to run entirely on Cloudflare's free-tier infrastructure.
+![Visitors](https://visitor-badge.laobi.icu/badge?page_id=fikihfirmansyah.vaultwarden-cloudflare)
 
-**30 Rust source files | 7,624 lines | 120 API routes | 146 E2E tests | 2.0 MB WASM binary**
+An unofficial port of [Vaultwarden](https://github.com/dani-garcia/vaultwarden) (alternative Bitwarden server) that runs on Cloudflare's free-tier infrastructure. It does not have full parity with upstream, see [Not implemented](#not-implemented).
 
 ## Architecture
 
@@ -50,8 +50,7 @@ Bitwarden Clients (Web/Desktop/Mobile/CLI/Browser Extension)
 ```bash
 # Install tools
 rustup target add wasm32-unknown-unknown
-cargo install worker-build
-npm install
+npm install   # worker-build is installed by the build step
 
 # Login to Cloudflare
 npx wrangler login
@@ -68,7 +67,7 @@ npx wrangler d1 create vaultwarden
 npx wrangler kv namespace create KV
 # → Copy id into wrangler.local.toml
 
-# Create R2 bucket
+# Optional: R2 bucket for files (without it, files go to KV, 25 MB per file)
 npx wrangler r2 bucket create vaultwarden-attachments
 ```
 
@@ -83,7 +82,11 @@ cp wrangler.toml wrangler.local.toml
 ```toml
 [vars]
 DOMAIN = "https://vaultwarden.your-subdomain.workers.dev"
+# Keep "true" until your own account exists, then set "false" and deploy again
+SIGNUPS_ALLOWED = "true"
 ```
+
+For the web vault, extract a release of [bw_web_builds](https://github.com/dani-garcia/bw_web_builds/releases) into `web-vault/build` (deploy fails if the folder is missing; remove `[assets]` to run without a web UI).
 
 ### 3. Set Secrets
 
@@ -111,36 +114,34 @@ In any Bitwarden client, go to **Settings → Self-hosted** and set the server U
 
 ## Features
 
-### Complete Bitwarden API Compatibility
+| Category | Supported |
+|----------|-----------|
+| **Identity** | Login (password, refresh, API key, SSO), prelogin, register |
+| **2FA** | TOTP authenticator, email, recovery codes |
+| **SSO/OIDC** | Authorization code flow with PKCE, auto-create users |
+| **Accounts** | Profile, password, email and KDF changes, key rotation, API key, devices, delete |
+| **Vault** | Sync, ciphers (bulk actions, import, purge, trash, archive, share), folders |
+| **Sends** | Text and file, password, expiration |
+| **Attachments** | R2 or KV |
+| **Organizations** | Members, roles, collections with read-only / hide-password / manage permissions |
+| **Emergency Access** | Invite, accept, confirm, initiate, approve, reject, view, takeover |
+| **Other** | WebSocket push, email (Cloudflare, Resend, SendGrid, Mailgun), admin API, events |
 
-| Category | Endpoints | Status |
-|----------|-----------|--------|
-| **Identity** | Login (password/refresh/API key/SSO), prelogin, register | ✅ |
-| **2FA** | TOTP authenticator, email 2FA, recovery codes | ✅ |
-| **SSO/OIDC** | Authorization code flow with PKCE, auto-create users | ✅ |
-| **Accounts** | Profile, password change, KDF, keys, API key, devices, delete | ✅ |
-| **Vault Sync** | Full sync with all ciphers, folders, collections, sends | ✅ |
-| **Ciphers** | CRUD, bulk delete/move, import, purge, soft delete/restore | ✅ |
-| **Folders** | Full CRUD | ✅ |
-| **Sends** | Text/file sends, public access with password, expiration | ✅ |
-| **Attachments** | Upload/download via R2, v2 API | ✅ |
-| **Organizations** | Create/delete, members invite/confirm/remove, collections | ✅ |
-| **Emergency Access** | Invite/accept/confirm, initiate/approve/reject, view/takeover | ✅ |
-| **WebSocket Push** | Real-time sync via Durable Objects, SignalR MessagePack | ✅ |
-| **Email** | 4 backends (CF Email Workers, Resend, SendGrid, Mailgun) | ✅ |
-| **Admin API** | User management, diagnostics, config, org overview | ✅ |
-| **Events** | Client event collection, org event listing | ✅ |
-| **Cron Jobs** | Purge expired sends, clean trashed ciphers | ✅ |
+Scheduled cleanup (expired Sends, old trash) runs only if you enable `[triggers]` in your config.
+
+### Not implemented
+
+Groups, organization policies, organization import, passkeys / WebAuthn, YubiKey, Duo, and login with device. There is no admin web page, only the admin API.
 
 ## Configuration Reference
 
-### Environment Variables (`wrangler.toml` `[vars]`)
+### Environment Variables (`[vars]` in `wrangler.local.toml`)
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DOMAIN` | required | Full URL where the worker is deployed |
 | `SIGNUPS_ALLOWED` | `"true"` | Allow new user registration |
-| `PASSWORD_ITERATIONS` | `"600000"` | Server-side PBKDF2 iterations for password hashing |
+| `PASSWORD_ITERATIONS` | `"100"` in the template, `"600000"` if unset | Server-side PBKDF2 iterations on top of the client's own KDF. Low to fit the Free plan CPU limit; raise it on a paid plan |
 | `ACCESS_TOKEN_VALIDITY` | `"7200"` | JWT access token lifetime in seconds |
 | `REFRESH_TOKEN_VALIDITY_DAYS` | `"30"` | Refresh token lifetime in days |
 | `MAIL_ENABLED` | `"false"` | Enable email sending |
@@ -150,10 +151,22 @@ In any Bitwarden client, go to **Settings → Self-hosted** and set the server U
 | `SSO_ENABLED` | `"false"` | Enable SSO/OIDC authentication |
 | `SSO_CLIENT_ID` | - | OIDC client ID |
 | `SSO_AUTHORITY` | - | OIDC issuer URL |
-| `CORS_ALLOWED_ORIGIN` | `"*"` | CORS allowed origin |
+| `CORS_ALLOWED_ORIGIN` | `DOMAIN` | CORS allowed origin |
 | `MAILGUN_DOMAIN` | - | Mailgun sending domain |
 
-### Secrets (`wrangler secret put`)
+### Inviting people while signups are closed
+
+Allow one address to register, then ask that person to sign up as usual:
+
+```bash
+curl -X POST https://vault.example.com/admin/invite \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"email":"person@example.com"}'
+```
+
+Organization invites only work for people who already have an account.
+
+### Secrets (`wrangler secret put -c wrangler.local.toml`)
 
 | Secret | Description |
 |--------|-------------|
@@ -167,22 +180,24 @@ In any Bitwarden client, go to **Settings → Self-hosted** and set the server U
 | Binding | Type | Description |
 |---------|------|-------------|
 | `DB` | D1 Database | Main database |
-| `KV` | KV Namespace | 2FA tokens, SSO state |
-| `ATTACHMENTS` | R2 Bucket | File attachments and send files |
+| `KV` | KV Namespace | 2FA email codes, SSO state, files when R2 is not set |
+| `ATTACHMENTS` | R2 Bucket (optional) | File attachments and Send files |
 | `NOTIFICATION_HUB` | Durable Object | WebSocket push notifications |
 
 ## Email Setup
 
 ### Cloudflare Email Workers (Free)
 1. Enable Email Routing on your domain
-2. Uncomment `[[send_email]]` in `wrangler.toml`
+2. Uncomment `[[send_email]]` in `wrangler.local.toml`
 3. Set `MAIL_ENABLED = "true"`, `MAIL_BACKEND = "cloudflare"`
 
 ### Resend / SendGrid / Mailgun
 ```bash
-npx wrangler secret put MAIL_API_KEY
+npx wrangler secret put MAIL_API_KEY -c wrangler.local.toml
 ```
 Set `MAIL_BACKEND` to `resend`, `sendgrid`, or `mailgun`.
+
+When email cannot be sent, organization invites are accepted automatically and only need to be confirmed.
 
 ## SSO/OIDC Setup
 
@@ -190,7 +205,7 @@ Set `MAIL_BACKEND` to `resend`, `sendgrid`, or `mailgun`.
 2. Redirect URI: `https://your-worker.workers.dev/identity/connect/oidc-signin`
 3. Set secrets and vars:
 ```bash
-npx wrangler secret put SSO_CLIENT_SECRET
+npx wrangler secret put SSO_CLIENT_SECRET -c wrangler.local.toml
 ```
 ```toml
 SSO_ENABLED = "true"
@@ -200,15 +215,20 @@ SSO_AUTHORITY = "https://auth.example.com/realms/master"
 
 ## Testing
 
+Create `.dev.vars` (ignored by git) for the local server:
+
 ```bash
-# 146 end-to-end tests covering all API endpoints
-npm run dev &
-sleep 20
-npx wrangler d1 execute vaultwarden --local --file=migrations/0001_initial.sql
-bash tests/run_tests.sh http://localhost:8787
+RSA_PRIVATE_KEY_PEM="<PEM key, newlines written as \n>"
+ADMIN_TOKEN="test-admin-token"
+DOMAIN="http://localhost:8787"
+SIGNUPS_ALLOWED="true"
 ```
 
-Tests cover: registration, prelogin, login (password/refresh/API key), profile CRUD, security stamp, folders CRUD, ciphers CRUD (create/read/update/delete/soft-delete/restore/move/import/purge), vault sync, sends (CRUD + public access), organizations (create/members/collections/delete), 2FA (TOTP/email), emergency access, equivalent domains, events, notifications, auth error handling, and full cleanup.
+```bash
+for f in migrations/*.sql; do npx wrangler d1 execute vaultwarden --local --file="$f"; done
+npm run dev &
+npm run test:full   # once the server is up
+```
 
 ## Cloudflare Free Tier Limits
 
@@ -224,10 +244,12 @@ Tests cover: registration, prelogin, login (password/refresh/API key), profile C
 ## Security Model
 
 - **Zero-knowledge**: All encryption/decryption happens client-side
-- **Double-hashed passwords**: Client PBKDF2/Argon2 → server PBKDF2 (600K iterations)
+- **Double-hashed passwords**: client PBKDF2/Argon2, then server PBKDF2 (`PASSWORD_ITERATIONS`)
 - **RSA-256 JWTs**: Private key stored as Cloudflare secret
 - **2FA enforcement**: TOTP + email verified during login flow
-- **Access control**: Per-cipher ownership + organization membership validation
+- **Access control**: per-cipher ownership, organization roles and collection permissions
+- **Rate limits**: 10 attempts per 15 minutes for login/2FA, Send passwords and the admin token
+- **TOTP**: each code is accepted once
 - **Security stamp rotation**: Invalidates all sessions on password change
 - **Constant-time comparison**: For all password and token checks
 - **Configurable CORS**: Restrict to your vault domain
