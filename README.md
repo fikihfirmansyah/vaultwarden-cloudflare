@@ -4,6 +4,14 @@
 
 An unofficial port of [Vaultwarden](https://github.com/dani-garcia/vaultwarden) (alternative Bitwarden server) that runs on Cloudflare's free-tier infrastructure. It does not have full parity with upstream, see [Not implemented](#not-implemented).
 
+## Read this before storing passwords in it
+
+- **Unofficial.** Not made, reviewed or supported by the Vaultwarden or Bitwarden projects. Report problems [here](https://github.com/fikihfirmansyah/vaultwarden-cloudflare/issues), and security problems [privately](SECURITY.md).
+- **Not security audited.** Much of the code added on top of the original port was written with AI assistance.
+- **Partly tested.** Passkeys, YubiKey, Duo, email delivery and some other features have only been tested against local stand-ins, or not with real hardware and services.
+- **Keep backups.** Export your vault regularly (encrypted export) and keep a copy outside this server. Save your 2FA recovery code.
+- No warranty, see [License](#license). If you want a mature self-hosted server, use [upstream Vaultwarden](https://github.com/dani-garcia/vaultwarden).
+
 ## Architecture
 
 ```
@@ -292,4 +300,12 @@ npm run test:full   # once the server is up
 
 ## License
 
-AGPL-3.0 (same as original Vaultwarden)
+AGPL-3.0, see [LICENSE.txt](LICENSE.txt) (same as original Vaultwarden). If you run a modified version for others, the licence requires you to offer them its source.
+
+## Credits
+
+- [dani-garcia/vaultwarden](https://github.com/dani-garcia/vaultwarden) and its contributors, whose server this port follows.
+- [cybercypher/vaultwarden-cloudflare](https://github.com/cybercypher/vaultwarden-cloudflare), the Workers port this repository is forked from.
+- Web vault builds from [dani-garcia/bw_web_builds](https://github.com/dani-garcia/bw_web_builds).
+
+Bitwarden is a trademark of Bitwarden, Inc. This project is not affiliated with it.
