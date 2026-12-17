@@ -17,7 +17,7 @@ pub async fn sync(req: Request, env: &Env) -> Result<Response> {
     // Fetch all user data in parallel (D1 is sequential per-request, but still structured)
     let folders = Folder::find_by_user(&user.uuid, &d1).await?;
     let ciphers = Cipher::find_by_user(&user.uuid, &d1).await?;
-    let collections = Collection::find_by_user(&user.uuid, &d1).await?;
+    let collections = crate::access::collections(&user.uuid, None, &d1).await?;
     let sends = Send::find_by_user(&user.uuid, &d1).await?;
     let memberships = Membership::find_confirmed_by_user(&user.uuid, &d1).await?;
 
@@ -29,17 +29,8 @@ pub async fn sync(req: Request, env: &Env) -> Result<Response> {
         }
     }
 
-    // Build cipher JSON list with folder/favorite info
-    let mut cipher_list = Vec::new();
-    for cipher in &ciphers {
-        let folder_id = FolderCipher::find_folder_for_cipher(&cipher.uuid, &user.uuid, &d1).await?;
-        let favorite = crate::models::cipher::Favorite::is_favorite(&user.uuid, &cipher.uuid, &d1).await?;
-        let collection_ids = CollectionCipher::find_collections_for_cipher(&cipher.uuid, &d1).await?;
-
-        let mut cipher_json = cipher.to_json(folder_id.as_deref(), favorite, &[]);
-        cipher_json["collectionIds"] = Value::Array(collection_ids.into_iter().map(Value::String).collect());
-        cipher_list.push(cipher_json);
-    }
+    let views = crate::api::vault::Views::load(&user.uuid, None, &d1).await?;
+    let cipher_list = ciphers.iter().map(|c| views.json(c, env)).collect::<Result<Vec<_>>>()?;
 
     // Build profile with orgs
     let mut profile = user.to_json();
@@ -52,7 +43,7 @@ pub async fn sync(req: Request, env: &Env) -> Result<Response> {
     let response = json!({
         "profile": profile,
         "folders": folders.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
-        "collections": collections.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
+        "collections": collections.iter().filter(|c| c.assigned != 0).map(|c| c.to_json()).collect::<Vec<_>>(),
         "ciphers": cipher_list,
         "domains": {
             "equivalentDomains": equivalent_domains,
@@ -61,6 +52,9 @@ pub async fn sync(req: Request, env: &Env) -> Result<Response> {
         },
         "policies": [],
         "sends": sends.iter().map(|s| s.to_json()).collect::<Vec<_>>(),
+        "userDecryption": {
+            "masterPasswordUnlock": user.master_password_unlock_json(),
+        },
         "unofficialServer": true,
         "object": "sync"
     });

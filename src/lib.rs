@@ -3,6 +3,7 @@
 
 #[macro_use]
 mod error;
+mod access;
 mod api;
 mod auth;
 mod crypto;
@@ -10,6 +11,7 @@ mod db;
 mod mail;
 mod models;
 mod notifications;
+mod rate_limit;
 mod storage;
 mod util;
 
@@ -53,7 +55,19 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = url.path();
     let method = req.method();
 
-    let result = route(req, &env, &path, method, &url).await;
+    // A request that presents an admin credential counts as a guess until it is accepted.
+    let admin_guess = (path == "/admin" && method == Method::Post)
+        || (path.starts_with("/admin/") && req.headers().get("Authorization").ok().flatten().is_some());
+    let admin_key = format!("admin:{}", rate_limit::client_ip(&req));
+    let allowed = match env.d1("DB") {
+        Ok(d1) if admin_guess => rate_limit::hit(&d1, &admin_key).await,
+        _ => check_session(&req, &env, path).await,
+    };
+
+    let result = match allowed {
+        Ok(()) => route(req, &env, &path, method, &url).await,
+        Err(e) => Err(e),
+    };
 
     let mut resp = match result {
         Ok(r) => r,
@@ -61,7 +75,30 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     };
 
     add_cors_headers(&mut resp, &env);
+
+    if admin_guess && resp.status_code() < 400 {
+        if let Ok(d1) = env.d1("DB") {
+            rate_limit::clear(&d1, &admin_key).await;
+        }
+    }
+
     Ok(resp)
+}
+
+/// Reject login tokens whose user is gone, disabled, or has rotated the security stamp.
+/// Requests without a valid login token pass through; each handler still does its own auth.
+async fn check_session(req: &Request, env: &Env, path: &str) -> error::Result<()> {
+    // Admin routes use ADMIN_TOKEN, not a user login token.
+    if path == "/admin" || path.starts_with("/admin/") {
+        return Ok(());
+    }
+    let domain = env.var("DOMAIN").map(|v| v.to_string()).unwrap_or_default();
+    let claims = match auth::get_auth_user(req, &domain, env) {
+        Ok(claims) => claims,
+        Err(_) => return Ok(()),
+    };
+    let d1 = env.d1("DB").map_err(|e| error::Error::internal(format!("D1 binding error: {e}")))?;
+    auth::validate_session(&claims, &d1).await
 }
 
 async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker::Url) -> error::Result<Response> {
@@ -71,14 +108,16 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
     if path == "/identity/connect/token" && method == Method::Post {
         return api::identity::login(req, env).await;
     }
-    if path == "/identity/accounts/prelogin" && method == Method::Post {
+    if (path == "/identity/accounts/prelogin" || path == "/identity/accounts/prelogin/password")
+        && method == Method::Post
+    {
         return api::identity::prelogin(req, env).await;
     }
     if path == "/identity/accounts/register" && method == Method::Post {
         return api::identity::register(req, env).await;
     }
     if path == "/identity/accounts/register/send-verification-email" && method == Method::Post {
-        return api::identity::register(req, env).await;
+        return api::identity::send_verification_email(req, env).await;
     }
     if path == "/identity/accounts/register/finish" && method == Method::Post {
         return api::identity::register(req, env).await;
@@ -107,6 +146,8 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
             let domain = env.var("DOMAIN").map(|v| v.to_string()).unwrap_or_default();
             let claims = auth::decode_login(&token, &domain, env)
                 .map_err(|_| error::Error::unauthorized("Invalid access token"))?;
+            let d1 = env.d1("DB").map_err(|e| error::Error::internal(format!("D1 binding error: {e}")))?;
+            auth::validate_session(&claims, &d1).await?;
 
             // Forward to the user's Durable Object for WebSocket handling
             let namespace = env
@@ -116,7 +157,13 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
                 namespace.id_from_name(&claims.sub).map_err(|e| error::Error::internal(format!("DO id error: {e}")))?;
             let stub = id.get_stub().map_err(|e| error::Error::internal(format!("DO stub error: {e}")))?;
 
-            let do_req = Request::new(&format!("https://do-internal/ws"), Method::Get)
+            // The runtime only lets a WebSocket response answer a request marked as an upgrade.
+            let mut do_req = Request::new("https://do-internal/ws", Method::Get)
+                .map_err(|e| error::Error::internal(format!("DO request error: {e}")))?;
+            do_req
+                .headers_mut()
+                .map_err(|e| error::Error::internal(format!("DO request error: {e}")))?
+                .set("Upgrade", "websocket")
                 .map_err(|e| error::Error::internal(format!("DO request error: {e}")))?;
 
             let resp = stub
@@ -183,6 +230,25 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
     if path == "/api/accounts/keys" && method == Method::Post {
         return api::accounts::post_keys(req, env).await;
     }
+    if path == "/api/accounts/keys" && method == Method::Get {
+        return api::keys::get_keys(req, env).await;
+    }
+    if path == "/api/accounts/email-token" && method == Method::Post {
+        return api::keys::email_token(req, env).await;
+    }
+    if path == "/api/accounts/email" && method == Method::Post {
+        return api::keys::change_email(req, env).await;
+    }
+    if path == "/api/accounts/key-management/key-rotation-data" && method == Method::Get {
+        return api::keys::rotation_data(req, env).await;
+    }
+    if path.starts_with("/api/users/") && method == Method::Get {
+        if let (Some(user_id), Some("public-key" | "keys")) =
+            (path_segment(path, "/api/users/", 0), path_segment(path, "/api/users/", 1).as_deref())
+        {
+            return api::keys::public_key(req, env, &user_id).await;
+        }
+    }
     if path == "/api/accounts/revision-date" && method == Method::Get {
         return api::accounts::revision_date(req, env).await;
     }
@@ -228,8 +294,28 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
     }
 
     // =========================================================================
+    // Attachment downloads (authorized by the token in the link)
+    // =========================================================================
+    if path.starts_with("/attachments/") && method == Method::Get {
+        if let (Some(cipher_id), Some(att_id)) =
+            (path_segment(path, "/attachments/", 0), path_segment(path, "/attachments/", 1))
+        {
+            return api::attachments::download(req, env, &cipher_id, &att_id).await;
+        }
+    }
+
+    // =========================================================================
     // API: Ciphers
     // =========================================================================
+    if path == "/api/ciphers/share" && (method == Method::Put || method == Method::Post) {
+        return api::ciphers::share_selected(req, env).await;
+    }
+    if (path == "/api/ciphers/archive" || path == "/api/ciphers/unarchive") && method == Method::Put {
+        return api::ciphers::archive_selected(req, env, path == "/api/ciphers/archive").await;
+    }
+    if path == "/api/ciphers/admin" && method == Method::Post {
+        return api::ciphers::create(req, env).await;
+    }
     if path == "/api/ciphers" {
         return match method {
             Method::Get => api::ciphers::list(req, env).await,
@@ -241,17 +327,23 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
     if path == "/api/ciphers/create" && method == Method::Post {
         return api::ciphers::create(req, env).await;
     }
-    if path.starts_with("/api/ciphers/organization-details") && method == Method::Get {
-        let response = json!({"data": [], "object": "list", "continuationToken": Value::Null});
-        return Response::from_json(&response).map_err(|e| error::Error::internal(e.to_string()));
+    if path == "/api/ciphers/organization-details" && method == Method::Get {
+        return api::ciphers::organization_details(req, env).await;
     }
     if path == "/api/ciphers/import" && method == Method::Post {
         return api::ciphers::import(req, env).await;
     }
+    if (path == "/api/ciphers/delete" || path == "/api/ciphers/delete-admin") && method == Method::Put {
+        return api::ciphers::soft_delete_selected(req, env).await;
+    }
     if (path == "/api/ciphers/delete" || path == "/api/ciphers/delete-admin")
-        && (method == Method::Post || method == Method::Put)
+        && (method == Method::Post || method == Method::Delete)
     {
         return api::ciphers::delete_selected(req, env).await;
+    }
+    // Bulk "move to trash" is PUT; POST on the same path (above) deletes permanently.
+    if (path == "/api/ciphers/restore" || path == "/api/ciphers/restore-admin") && method == Method::Put {
+        return api::ciphers::restore_selected(req, env).await;
     }
     if (path == "/api/ciphers/move") && (method == Method::Post || method == Method::Put) {
         return api::ciphers::move_selected(req, env).await;
@@ -263,17 +355,49 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
         if let Some(uuid) = path_segment(path, "/api/ciphers/", 0) {
             let sub = path_segment(path, "/api/ciphers/", 1);
             match sub.as_deref() {
-                Some("delete") | Some("delete-admin") => {
+                // PUT moves to trash, POST deletes permanently.
+                Some("delete") | Some("delete-admin") if method == Method::Put => {
                     return api::ciphers::soft_delete(req, env, &uuid).await;
+                }
+                Some("delete") | Some("delete-admin") if method == Method::Post => {
+                    return api::ciphers::delete(req, env, &uuid).await;
                 }
                 Some("restore") | Some("restore-admin") => {
                     return api::ciphers::restore(req, env, &uuid).await;
                 }
-                Some("admin") if method == Method::Get => {
-                    return api::ciphers::get(req, env, &uuid).await;
+                Some("admin") => {
+                    return match method {
+                        Method::Get => api::ciphers::get(req, env, &uuid).await,
+                        Method::Put | Method::Post => api::ciphers::update(req, env, &uuid).await,
+                        Method::Delete => api::ciphers::delete(req, env, &uuid).await,
+                        _ => Err(error::Error::new("Method not allowed", 405)),
+                    };
+                }
+                Some("share") if method == Method::Put || method == Method::Post => {
+                    return api::ciphers::share(req, env, &uuid).await;
+                }
+                Some("collections" | "collections-admin" | "shared-folders" | "shared-folders-admin")
+                    if method == Method::Put || method == Method::Post =>
+                {
+                    return api::ciphers::set_collections(req, env, &uuid, false).await;
+                }
+                Some("collections_v2" | "shared-folders_v2") if method == Method::Put || method == Method::Post => {
+                    return api::ciphers::set_collections(req, env, &uuid, true).await;
+                }
+                Some("archive") if method == Method::Put => {
+                    return api::ciphers::archive(req, env, &uuid, true).await;
+                }
+                Some("unarchive") if method == Method::Put => {
+                    return api::ciphers::archive(req, env, &uuid, false).await;
+                }
+                Some("attachment-admin") if method == Method::Post => {
+                    return api::attachments::create_v2(req, env, &uuid).await;
                 }
                 Some("details") if method == Method::Get => {
                     return api::ciphers::get(req, env, &uuid).await;
+                }
+                Some("partial") if method == Method::Put || method == Method::Post => {
+                    return api::ciphers::update_partial(req, env, &uuid).await;
                 }
                 None => {
                     return match method {
@@ -450,7 +574,7 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
                     return api::organizations::delete_org(req, env, &org_id).await;
                 }
                 Some("leave") if method == Method::Post => {
-                    return api::organizations::leave(req, env, &org_id).await;
+                    return api::org_access::leave(req, env, &org_id).await;
                 }
                 Some("keys") if method == Method::Get => {
                     return api::organizations::get_org_keys(req, env, &org_id).await;
@@ -459,28 +583,40 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
                     let user_sub = path_segment(path, "/api/organizations/", 2);
                     match user_sub.as_deref() {
                         Some("invite") if method == Method::Post => {
-                            return api::organizations::invite_member(req, env, &org_id).await;
+                            return api::org_access::invite_member(req, env, &org_id).await;
                         }
                         Some("mini-details") if method == Method::Get => {
-                            return api::organizations::get_members(req, env, &org_id).await;
+                            return api::org_access::mini_details(req, env, &org_id).await;
                         }
                         Some(member_id) => {
                             let member_sub = path_segment(path, "/api/organizations/", 3);
                             match member_sub.as_deref() {
                                 Some("confirm") if method == Method::Post => {
-                                    return api::organizations::confirm_member(req, env, &org_id, member_id).await;
+                                    return api::org_access::confirm_member(req, env, &org_id, member_id).await;
                                 }
                                 Some("accept") if method == Method::Post => {
-                                    return api::organizations::accept_invite(req, env, &org_id, member_id).await;
+                                    return api::org_access::accept_invite(req, env, &org_id, member_id).await;
                                 }
-                                None if method == Method::Delete => {
-                                    return api::organizations::delete_member(req, env, &org_id, member_id).await;
+                                Some("delete") if method == Method::Post => {
+                                    return api::org_access::delete_member(req, env, &org_id, member_id).await;
+                                }
+                                None => {
+                                    return match method {
+                                        Method::Get => api::org_access::get_member(req, env, &org_id, member_id).await,
+                                        Method::Put | Method::Post => {
+                                            api::org_access::edit_member(req, env, &org_id, member_id).await
+                                        }
+                                        Method::Delete => {
+                                            api::org_access::delete_member(req, env, &org_id, member_id).await
+                                        }
+                                        _ => Err(error::Error::new("Method not allowed", 405)),
+                                    };
                                 }
                                 _ => {}
                             }
                         }
                         None => {
-                            return api::organizations::get_members(req, env, &org_id).await;
+                            return api::org_access::get_members(req, env, &org_id).await;
                         }
                     }
                 }
@@ -488,27 +624,33 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
                     let col_sub = path_segment(path, "/api/organizations/", 2);
                     match col_sub.as_deref() {
                         Some("details") if method == Method::Get => {
-                            return api::organizations::get_collections(req, env, &org_id).await;
+                            return api::org_access::collection_details(req, env, &org_id, None).await;
                         }
                         Some(col_id) => {
                             let col_action = path_segment(path, "/api/organizations/", 3);
                             match col_action.as_deref() {
                                 Some("delete") if method == Method::Post => {
-                                    return api::organizations::delete_collection(req, env, &org_id, col_id).await;
+                                    return api::org_access::delete_collection(req, env, &org_id, col_id).await;
                                 }
                                 Some("details") if method == Method::Get => {
-                                    return api::organizations::get_collections(req, env, &org_id).await;
+                                    return api::org_access::collection_details(req, env, &org_id, Some(col_id)).await;
+                                }
+                                Some("users") if method == Method::Get => {
+                                    return api::org_access::get_collection_users(req, env, &org_id, col_id).await;
                                 }
                                 None if method == Method::Delete => {
-                                    return api::organizations::delete_collection(req, env, &org_id, col_id).await;
+                                    return api::org_access::delete_collection(req, env, &org_id, col_id).await;
+                                }
+                                None if method == Method::Put || method == Method::Post => {
+                                    return api::org_access::update_collection(req, env, &org_id, col_id).await;
                                 }
                                 _ => {}
                             }
                         }
                         None => {
                             return match method {
-                                Method::Get => api::organizations::get_collections(req, env, &org_id).await,
-                                Method::Post => api::organizations::create_collection(req, env, &org_id).await,
+                                Method::Get => api::org_access::get_collections(req, env, &org_id).await,
+                                Method::Post => api::org_access::create_collection(req, env, &org_id).await,
                                 _ => Err(error::Error::new("Method not allowed", 405)),
                             };
                         }
@@ -560,6 +702,12 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
                             }
                             None if method == Method::Get => {
                                 return api::attachments::get(req, env, &cipher_id, att_id).await;
+                            }
+                            Some("admin") if method == Method::Get => {
+                                return api::attachments::get(req, env, &cipher_id, att_id).await;
+                            }
+                            Some("admin") if method == Method::Delete => {
+                                return api::attachments::delete(req, env, &cipher_id, att_id).await;
                             }
                             _ => {}
                         }
@@ -662,11 +810,6 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
     if path == "/api/accounts/avatar" && method == Method::Put {
         return api::accounts::put_profile(req, env).await;
     }
-    if path.starts_with("/api/users/") && path.ends_with("/public-key") && method == Method::Get {
-        // Return empty public key for unknown users
-        let response = json!({"userId": "", "publicKey": Value::Null, "object": "userKey"});
-        return Response::from_json(&response).map_err(|e| error::Error::internal(e.to_string()));
-    }
     if path == "/api/accounts/verify-email" && method == Method::Post {
         // Mark email as verified
         let domain = env.var("DOMAIN").map(|v| v.to_string()).unwrap_or_default();
@@ -713,6 +856,17 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
     if path == "/api/accounts/delete-recover-token" && method == Method::Post {
         return api::accounts::delete_account(req, env).await;
     }
+    // Features this server does not have: answer with an empty list instead of 404.
+    if matches!(path, "/api/webauthn" | "/api/auth-requests" | "/api/auth-requests/pending" | "/api/policies")
+        && method == Method::Get
+    {
+        let response = json!({"data": [], "object": "list", "continuationToken": Value::Null});
+        return Response::from_json(&response).map_err(|e| error::Error::internal(e.to_string()));
+    }
+    // Push tokens of mobile apps: push is not supported, accept and ignore.
+    if path.starts_with("/api/devices/identifier/") && (path.ends_with("/token") || path.ends_with("/clear-token")) {
+        return Response::ok("").map_err(|e| error::Error::internal(e.to_string()));
+    }
     if path == "/api/tasks" && method == Method::Get {
         let response = json!({"data": [], "object": "list", "continuationToken": Value::Null});
         return Response::from_json(&response).map_err(|e| error::Error::internal(e.to_string()));
@@ -721,7 +875,16 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
         return Response::ok("false").map_err(|e| error::Error::internal(e.to_string()));
     }
     if path == "/api/accounts/key-management/rotate-user-account-keys" && method == Method::Post {
-        return api::accounts::post_kdf(req, env).await;
+        return api::keys::rotate(req, env).await;
+    }
+    // Trusted devices are not supported: nothing to revoke.
+    if (path == "/api/devices/untrust" || path == "/api/devices/lost-trust") && method == Method::Post {
+        return Response::ok("").map_err(|e| error::Error::internal(e.to_string()));
+    }
+    if path.starts_with("/api/devices/identifier/") && method == Method::Get {
+        if let Some(id) = path_segment(path, "/api/devices/identifier/", 0) {
+            return api::accounts::get_device(req, env, &id).await;
+        }
     }
     if path.starts_with("/api/organizations/") && path.contains("/events") && method == Method::Get {
         let response = json!({"data": [], "object": "list", "continuationToken": Value::Null});
@@ -842,6 +1005,12 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     // Cleanup expired sends, trashed ciphers, etc.
     if let Ok(d1) = env.d1("DB") {
+        let _ = db::execute(
+            &d1,
+            "DELETE FROM rate_limits WHERE reset_at < ?1",
+            &[db::val_i64(chrono::Utc::now().timestamp())],
+        )
+        .await;
         let now = util::now_utc();
 
         // Purge sends past deletion date

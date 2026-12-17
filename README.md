@@ -62,11 +62,11 @@ npx wrangler login
 ```bash
 # Create D1 database
 npx wrangler d1 create vaultwarden
-# → Copy database_id into wrangler.toml
+# → Copy database_id into wrangler.local.toml (see step 2)
 
 # Create KV namespace
 npx wrangler kv namespace create KV
-# → Copy id into wrangler.toml
+# → Copy id into wrangler.local.toml
 
 # Create R2 bucket
 npx wrangler r2 bucket create vaultwarden-attachments
@@ -74,7 +74,11 @@ npx wrangler r2 bucket create vaultwarden-attachments
 
 ### 2. Configure
 
-Edit `wrangler.toml` with your resource IDs and domain:
+`wrangler.toml` is a template. Copy it to `wrangler.local.toml`, which git ignores, and put your resource IDs, domain and mail address there, so they never end up in a commit:
+
+```bash
+cp wrangler.toml wrangler.local.toml
+```
 
 ```toml
 [vars]
@@ -85,20 +89,20 @@ DOMAIN = "https://vaultwarden.your-subdomain.workers.dev"
 
 ```bash
 # Generate and set RSA key (PKCS#8 or PKCS#1 format both work)
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 | npx wrangler secret put RSA_PRIVATE_KEY_PEM
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 | npx wrangler secret put RSA_PRIVATE_KEY_PEM -c wrangler.local.toml
 
 # Set admin token
-echo "your-admin-token" | npx wrangler secret put ADMIN_TOKEN
+echo "your-admin-token" | npx wrangler secret put ADMIN_TOKEN -c wrangler.local.toml
 ```
 
 ### 4. Deploy
 
 ```bash
-# Run database migration
-npx wrangler d1 execute vaultwarden --file=migrations/0001_initial.sql
+# Run database migrations (again after every update; they are safe to repeat)
+for f in migrations/*.sql; do npx wrangler d1 execute vaultwarden --remote -c wrangler.local.toml --file="$f"; done
 
 # Deploy
-npm run deploy
+npx wrangler deploy -c wrangler.local.toml
 ```
 
 ### 5. Configure Client

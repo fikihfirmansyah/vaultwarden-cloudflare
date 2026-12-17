@@ -26,6 +26,13 @@ pub fn is_enabled(env: &Env) -> bool {
     env.var("MAIL_ENABLED").map(|v| v.to_string() == "true").unwrap_or(false)
 }
 
+/// Enabled and able to deliver: the Cloudflare backend also needs its binding.
+pub fn can_send(env: &Env) -> bool {
+    let bound =
+        || js_sys::Reflect::get(env.as_ref(), &JsValue::from_str("SEND_EMAIL")).is_ok_and(|b| !b.is_undefined());
+    is_enabled(env) && (get_backend(env) != "cloudflare" || bound())
+}
+
 fn get_from(env: &Env) -> String {
     env.var("MAIL_FROM").map(|v| v.to_string()).unwrap_or_else(|_| "vaultwarden@example.com".to_string())
 }

@@ -112,6 +112,7 @@ pub async fn disable_user(req: Request, env: &Env, user_id: &str) -> Result<Resp
     .await?;
 
     // Force logout
+    crate::models::Device::delete_all_by_user(user_id, &d1).await?;
     crate::notifications::notify_logout(env, user_id, None).await;
 
     Response::ok("").map_err(|e| Error::internal(e.to_string()))
@@ -145,6 +146,7 @@ pub async fn deauth_user(req: Request, env: &Env, user_id: &str) -> Result<Respo
     )
     .await?;
 
+    crate::models::Device::delete_all_by_user(user_id, &d1).await?;
     crate::notifications::notify_logout(env, user_id, None).await;
 
     Response::ok("").map_err(|e| Error::internal(e.to_string()))

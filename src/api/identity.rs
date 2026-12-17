@@ -4,6 +4,7 @@ use worker::{D1Database, Env, Request, Response};
 use crate::auth;
 use crate::error::{Error, Result};
 use crate::models::{Device, User};
+use crate::rate_limit;
 
 /// POST /identity/connect/token
 /// Handles password, refresh_token, and client_credentials grants.
@@ -52,17 +53,10 @@ async fn password_login(
     let username = params.get("username").ok_or_else(|| Error::bad_request("username required"))?;
     let password = params.get("password").ok_or_else(|| Error::bad_request("password required"))?;
 
-    // Rate limiting: max 10 failed attempts per email per 15 minutes
-    if let Ok(kv) = env.kv("KV") {
-        let key = format!("ratelimit_login_{}", username.to_lowercase());
-        if let Ok(Some(count_str)) = kv.get(&key).text().await {
-            if let Ok(count) = count_str.parse::<u32>() {
-                if count >= 10 {
-                    return Err(Error::new("Too many login attempts. Try again later.", 429));
-                }
-            }
-        }
-    }
+    // Max 10 password or 2FA attempts per email per 15 minutes
+    let limit_key = rate_limit::login_key(username);
+    rate_limit::hit(d1, &limit_key).await?;
+
     let client_id = params.get("client_id").map(|s| s.as_str()).unwrap_or("web");
     let device_identifier =
         params.get("deviceIdentifier").ok_or_else(|| Error::bad_request("deviceIdentifier required"))?;
@@ -80,18 +74,6 @@ async fn password_login(
 
     // Verify password
     if !user.check_valid_password(password) {
-        // Increment rate limit counter on failure
-        if let Ok(kv) = env.kv("KV") {
-            let key = format!("ratelimit_login_{}", username.to_lowercase());
-            let count: u32 = kv.get(&key).text().await.ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let _ = kv
-                .put(&key, &(count + 1).to_string())
-                .map(|p| p.expiration_ttl(900)) // 15 minute window
-                .ok();
-            if let Some(p) = kv.put(&key, &(count + 1).to_string()).ok() {
-                let _ = p.expiration_ttl(900).execute().await;
-            }
-        }
         return Err(Error::bad_request("Username or password is incorrect."));
     }
 
@@ -99,8 +81,24 @@ async fn password_login(
     let two_factor_token = params.get("twoFactorToken").map(|s| s.as_str());
     let two_factor_provider = params.get("twoFactorProvider").and_then(|s| s.parse::<i32>().ok());
     let two_factor_remember = params.get("twoFactorRemember").map(|s| s.as_str());
-    crate::api::twofactor::verify_2fa(&user.uuid, two_factor_token, two_factor_provider, two_factor_remember, d1, env)
-        .await?;
+    if let Err(e) = crate::api::twofactor::verify_2fa(
+        &user.uuid,
+        two_factor_token,
+        two_factor_provider,
+        two_factor_remember,
+        d1,
+        env,
+    )
+    .await
+    {
+        // A request without a token is the normal "2FA required" prompt, not a guess.
+        if two_factor_token.is_none() {
+            rate_limit::refund(d1, &limit_key).await;
+        }
+        return Err(e);
+    }
+
+    rate_limit::clear(d1, &limit_key).await;
 
     // Find or create device
     let mut device = match Device::find_by_uuid_and_user(device_identifier, &user.uuid, d1).await? {
@@ -148,6 +146,7 @@ async fn password_login(
         "refresh_token": refresh_token,
         "Key": user.akey,
         "PrivateKey": user.private_key,
+        "AccountKeys": user.account_keys_json(),
         "Kdf": user.client_kdf_type,
         "KdfIterations": user.client_kdf_iter,
         "KdfMemory": user.client_kdf_memory,
@@ -158,6 +157,7 @@ async fn password_login(
         "unofficialServer": true,
         "UserDecryptionOptions": {
             "hasMasterPassword": true,
+            "masterPasswordUnlock": user.master_password_unlock_json(),
             "object": "userDecryptionOptions"
         }
     });
@@ -229,6 +229,7 @@ async fn refresh_login(
         "refresh_token": new_refresh_token,
         "Key": user.akey,
         "PrivateKey": user.private_key,
+        "AccountKeys": user.account_keys_json(),
         "Kdf": user.client_kdf_type,
         "KdfIterations": user.client_kdf_iter,
         "KdfMemory": user.client_kdf_memory,
@@ -296,6 +297,7 @@ async fn api_key_login(
         "token_type": "Bearer",
         "Key": user.akey,
         "PrivateKey": user.private_key,
+        "AccountKeys": user.account_keys_json(),
         "Kdf": user.client_kdf_type,
         "KdfIterations": user.client_kdf_iter,
         "scope": "api",
@@ -305,14 +307,14 @@ async fn api_key_login(
     Response::from_json(&response).map_err(|e| Error::internal(e.to_string()))
 }
 
-/// POST /identity/accounts/prelogin
+/// POST /identity/accounts/prelogin and /identity/accounts/prelogin/password (newer clients)
 pub async fn prelogin(mut req: Request, env: &Env) -> Result<Response> {
     let body: Value = req.json().await.map_err(|e| Error::bad_request(format!("Invalid JSON: {e}")))?;
     let email = body["email"].as_str().ok_or_else(|| Error::bad_request("email is required"))?;
 
     let d1 = env.d1("DB").map_err(|e| Error::internal(e.to_string()))?;
 
-    let response = if let Some(user) = User::find_by_email(email, &d1).await? {
+    let mut response = if let Some(user) = User::find_by_email(email, &d1).await? {
         json!({
             "kdf": user.client_kdf_type,
             "kdfIterations": user.client_kdf_iter,
@@ -329,7 +331,27 @@ pub async fn prelogin(mut req: Request, env: &Env) -> Result<Response> {
         })
     };
 
+    response["kdfSettings"] = json!({
+        "kdfType": response["kdf"],
+        "iterations": response["kdfIterations"],
+        "memory": response["kdfMemory"],
+        "parallelism": response["kdfParallelism"],
+    });
+    response["salt"] = json!(email.trim().to_lowercase());
+
     Response::from_json(&response).map_err(|e| Error::internal(e.to_string()))
+}
+
+/// POST /identity/accounts/register/send-verification-email
+///
+/// First step of the web vault signup. No verification mail is sent: a string token in the
+/// response makes the client continue straight to the "finish signup" page.
+/// The signup rules are enforced by `register` when the signup is finished.
+pub async fn send_verification_email(mut req: Request, env: &Env) -> Result<Response> {
+    let body: Value = req.json().await.map_err(|e| Error::bad_request(format!("Invalid JSON: {e}")))?;
+    body["email"].as_str().ok_or_else(|| Error::bad_request("email is required"))?;
+
+    Response::from_json(&crate::util::get_uuid()).map_err(|e| Error::internal(e.to_string()))
 }
 
 /// POST /identity/accounts/register (legacy) and POST /api/accounts/register

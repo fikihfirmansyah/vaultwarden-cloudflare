@@ -71,7 +71,8 @@ fn base32_decode(data: &str) -> Option<Vec<u8>> {
     Some(result)
 }
 
-fn verify_totp(secret: &str, code: &str, time_step: u64) -> bool {
+/// The time step the code belongs to, if it is valid.
+fn verify_totp(secret: &str, code: &str, time_step: u64) -> Option<u64> {
     // Allow 1 time step of drift in either direction
     let now = chrono::Utc::now().timestamp() as u64;
     for offset in [-1i64, 0, 1] {
@@ -92,12 +93,12 @@ fn verify_totp(secret: &str, code: &str, time_step: u64) -> bool {
 
                 let expected = format!("{:06}", otp_code % 1_000_000);
                 if crate::crypto::ct_eq(&expected, code) {
-                    return true;
+                    return Some(counter);
                 }
             }
         }
     }
-    false
+    None
 }
 
 // ============================================================================
@@ -190,7 +191,7 @@ pub async fn activate_authenticator(mut req: Request, env: &Env) -> Result<Respo
     let token = body["token"].as_str().ok_or_else(|| Error::bad_request("token required"))?;
 
     // Verify the TOTP token matches the key
-    if !verify_totp(key, token, 30) {
+    if verify_totp(key, token, 30).is_none() {
         return Err(Error::bad_request("Invalid TOTP token. Make sure your authenticator app is set up correctly."));
     }
 
@@ -359,7 +360,17 @@ pub async fn send_email_login(mut req: Request, env: &Env) -> Result<Response> {
     let body: Value = req.json().await.map_err(|e| Error::bad_request(e.to_string()))?;
     let email = body["email"].as_str().ok_or_else(|| Error::bad_request("email required"))?;
 
-    let user = User::find_by_email(email, &d1).await?.ok_or_else(|| Error::not_found("User not found"))?;
+    let password_hash =
+        body["masterPasswordHash"].as_str().ok_or_else(|| Error::bad_request("masterPasswordHash required"))?;
+
+    let limit_key = crate::rate_limit::login_key(email);
+    crate::rate_limit::hit(&d1, &limit_key).await?;
+    let user = match User::find_by_email(email, &d1).await? {
+        Some(user) if user.check_valid_password(password_hash) => user,
+        _ => return Err(Error::bad_request("Username or password is incorrect.")),
+    };
+    // Not `clear`: that would let someone who knows the password reset the 2FA guess counter.
+    crate::rate_limit::refund(&d1, &limit_key).await;
 
     // Check if email 2FA is enabled
     #[derive(serde::Deserialize)]
@@ -463,9 +474,9 @@ pub async fn verify_2fa(
         if !remember.is_empty() {
             // Verify remember token JWT
             let domain = env.var("DOMAIN").map(|v| v.to_string()).unwrap_or_default();
-            if auth::decode_jwt::<auth::TwoFactorRememberClaims>(remember, &format!("{domain}|2faremember"), env)
-                .is_ok()
-            {
+            let claims =
+                auth::decode_jwt::<auth::TwoFactorRememberClaims>(remember, &format!("{domain}|2faremember"), env);
+            if claims.is_ok_and(|c| c.sub == user_uuid) {
                 return Ok(true);
             }
         }
@@ -492,16 +503,18 @@ pub async fn verify_2fa(
             // TOTP authenticator
             let totp_factor = factors.iter().find(|f| f.atype == TOTP_TYPE);
             if let Some(tf) = totp_factor {
-                if verify_totp(&tf.data, token, 30) {
-                    // Update last_used
-                    let now = chrono::Utc::now().timestamp();
-                    let _ = db::execute(
+                if let Some(step) = verify_totp(&tf.data, token, 30) {
+                    // Each code works once: only a later time step than the last one is taken.
+                    let fresh: Option<Value> = db::query_one(
                         d1,
-                        "UPDATE twofactor SET last_used = ?1 WHERE user_uuid = ?2 AND atype = ?3",
-                        &[db::val_i64(now), db::val(user_uuid), db::val_i32(TOTP_TYPE)],
+                        "UPDATE twofactor SET last_used = ?1
+                         WHERE user_uuid = ?2 AND atype = ?3 AND last_used < ?1 RETURNING uuid",
+                        &[db::val_i64(step as i64), db::val(user_uuid), db::val_i32(TOTP_TYPE)],
                     )
-                    .await;
-                    return Ok(true);
+                    .await?;
+                    if fresh.is_some() {
+                        return Ok(true);
+                    }
                 }
             }
             Err(Error::bad_request("Invalid TOTP token"))

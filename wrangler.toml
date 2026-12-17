@@ -1,17 +1,32 @@
+# Template. Do not put your own domain, IDs or addresses in this file:
+# copy it to wrangler.local.toml (ignored by git), edit that, and deploy with
+#   npx wrangler deploy -c wrangler.local.toml
 name = "vaultwarden"
 main = "build/worker/shim.mjs"
 compatibility_date = "2024-12-01"
 
+# Custom domain: wrangler creates the DNS record and certificate on deploy
+# routes = [{ pattern = "vault.example.com", custom_domain = true }]
+
+# Web vault UI, not in git. Before the first deploy, extract a release of
+# https://github.com/dani-garcia/bw_web_builds/releases into web-vault/build
+# (deploy fails if the folder is missing; remove [assets] to run without a web UI).
+# Matching files are served directly; every other path goes to the Worker.
+[assets]
+directory = "./web-vault/build"
+
 [build]
-command = "cargo install -q worker-build && worker-build --release"
+command = "cargo install -q worker-build --version ~0.7 && worker-build --release"
 
 [vars]
 # Domain where this worker is deployed (e.g., "https://vaultwarden.yourdomain.workers.dev")
 DOMAIN = "https://vaultwarden.example.com"
-# Set to "true" to allow new user signups
+# Set to "false" once your own accounts exist, then deploy again
 SIGNUPS_ALLOWED = "true"
-# Password iterations for server-side hashing of the master password hash
-PASSWORD_ITERATIONS = "600000"
+# Password iterations for server-side hashing of the master password hash.
+# Low so it fits the Workers Free CPU limit (the client has already run its own
+# KDF). Raise to "600000" on a paid plan.
+PASSWORD_ITERATIONS = "100"
 # Access token validity in seconds (default 2 hours)
 ACCESS_TOKEN_VALIDITY = "7200"
 # Refresh token validity in days (default 30)
@@ -60,7 +75,7 @@ bindings = [
 
 [[migrations]]
 tag = "v1"
-new_classes = ["NotificationHub"]
+new_sqlite_classes = ["NotificationHub"]
 
 # Cloudflare Email Workers binding (for MAIL_BACKEND = "cloudflare")
 # Requires Email Routing enabled on your domain
