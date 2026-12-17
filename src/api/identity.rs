@@ -1,6 +1,8 @@
 use serde_json::{json, Value};
 use worker::{D1Database, Env, Request, Response};
 
+use crate::api::auth_requests::AuthRequest;
+use crate::api::events::{self, Actor};
 use crate::auth;
 use crate::error::{Error, Result};
 use crate::models::{Device, User};
@@ -9,6 +11,7 @@ use crate::rate_limit;
 /// POST /identity/connect/token
 /// Handles password, refresh_token, and client_credentials grants.
 pub async fn login(mut req: Request, env: &Env) -> Result<Response> {
+    let client_ip = rate_limit::client_ip(&req);
     let body = req.text().await.map_err(|e| Error::bad_request(format!("Failed to read body: {e}")))?;
     let params: std::collections::HashMap<String, String> =
         serde_urlencoded::from_str(&body).map_err(|e| Error::bad_request(format!("Invalid form data: {e}")))?;
@@ -18,7 +21,7 @@ pub async fn login(mut req: Request, env: &Env) -> Result<Response> {
     let domain = get_domain(env);
 
     match grant_type {
-        "password" => password_login(&params, &d1, env, &domain).await,
+        "password" => password_login(&params, &d1, env, &domain, &client_ip).await,
         "refresh_token" => refresh_login(&params, &d1, env, &domain).await,
         "client_credentials" => api_key_login(&params, &d1, env, &domain).await,
         "authorization_code" => {
@@ -49,6 +52,7 @@ async fn password_login(
     d1: &D1Database,
     env: &Env,
     domain: &str,
+    client_ip: &str,
 ) -> Result<Response> {
     let username = params.get("username").ok_or_else(|| Error::bad_request("username required"))?;
     let password = params.get("password").ok_or_else(|| Error::bad_request("password required"))?;
@@ -72,33 +76,54 @@ async fn password_login(
         return Err(Error::bad_request("This user has been disabled."));
     }
 
-    // Verify password
-    if !user.check_valid_password(password) {
-        return Err(Error::bad_request("Username or password is incorrect."));
-    }
+    let account = Actor::device(env, &user.uuid, device_type, client_ip);
+
+    // Verify the password, or the access code of an approved "log in with device" request
+    let auth_request = match params.get("authRequest") {
+        Some(id) => Some(
+            AuthRequest::find(id, d1)
+                .await?
+                .filter(|r| r.allows_login(&user.uuid, password, client_ip))
+                .ok_or_else(|| Error::bad_request("Username or access code is incorrect."))?,
+        ),
+        None if user.check_valid_password(password) => None,
+        None => {
+            account.account(d1, events::USER_FAILED_LOGIN).await;
+            return Err(Error::bad_request("Username or password is incorrect."));
+        }
+    };
 
     // Verify 2FA if enabled
-    let two_factor_token = params.get("twoFactorToken").map(|s| s.as_str());
-    let two_factor_provider = params.get("twoFactorProvider").and_then(|s| s.parse::<i32>().ok());
-    let two_factor_remember = params.get("twoFactorRemember").map(|s| s.as_str());
-    if let Err(e) = crate::api::twofactor::verify_2fa(
-        &user.uuid,
-        two_factor_token,
-        two_factor_provider,
-        two_factor_remember,
-        d1,
-        env,
-    )
-    .await
-    {
-        // A request without a token is the normal "2FA required" prompt, not a guess.
-        if two_factor_token.is_none() {
-            rate_limit::refund(d1, &limit_key).await;
+    let attempt = crate::api::twofactor::Attempt {
+        token: params.get("twoFactorToken").map(|s| s.as_str()),
+        provider: params.get("twoFactorProvider").and_then(|s| s.parse().ok()),
+        remember: params.get("twoFactorRemember").is_some_and(|s| s == "1"),
+        device: device_identifier,
+        client: client_id,
+    };
+    let guessed = attempt.token.is_some();
+    let remember_token = match crate::api::twofactor::verify_2fa(&user, attempt, d1, env).await {
+        Ok(token) => token,
+        Err(e) => {
+            // A request without a token is the normal "2FA required" prompt, not a guess.
+            if !guessed {
+                rate_limit::refund(d1, &limit_key).await;
+            } else {
+                account.account(d1, events::USER_FAILED_2FA).await;
+            }
+            return Err(e);
         }
-        return Err(e);
+    };
+
+    // Marked only after 2FA, so that the 2FA prompt does not use the request up.
+    if let Some(request) = auth_request {
+        if !request.mark_used(d1).await? {
+            return Err(Error::bad_request("Username or access code is incorrect."));
+        }
     }
 
     rate_limit::clear(d1, &limit_key).await;
+    account.account(d1, events::USER_LOGGED_IN).await;
 
     // Find or create device
     let mut device = match Device::find_by_uuid_and_user(device_identifier, &user.uuid, d1).await? {
@@ -139,7 +164,7 @@ async fn password_login(
     let access_token = auth::encode_jwt(&access_claims, env)?;
     let refresh_token = auth::encode_jwt(&refresh_claims, env)?;
 
-    let response = json!({
+    let mut response = json!({
         "access_token": access_token,
         "expires_in": access_validity,
         "token_type": "Bearer",
@@ -161,6 +186,10 @@ async fn password_login(
             "object": "userDecryptionOptions"
         }
     });
+
+    if let Some(token) = remember_token {
+        response["TwoFactorToken"] = json!(token);
+    }
 
     Response::from_json(&response).map_err(|e| Error::internal(e.to_string()))
 }

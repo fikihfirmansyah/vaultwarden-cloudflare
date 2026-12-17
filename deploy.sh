@@ -346,6 +346,9 @@ compatibility_date = "2024-12-01"
 [build]
 command = "cargo install -q worker-build --version ~0.7 && worker-build --release"
 
+[triggers]
+crons = ["0 */6 * * *"]
+
 [vars]
 DOMAIN = "${DOMAIN}"
 SIGNUPS_ALLOWED = "${SIGNUPS_ALLOWED}"

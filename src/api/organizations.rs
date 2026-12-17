@@ -14,6 +14,9 @@ pub async fn create(mut req: Request, env: &Env) -> Result<Response> {
     let d1 = env.d1("DB").map_err(|e| Error::internal(e.to_string()))?;
 
     let body: Value = req.json().await.map_err(|e| Error::bad_request(e.to_string()))?;
+    let single = crate::api::policies::SINGLE_ORG;
+    crate::api::policies::forbid(&claims.sub, single, "An organization policy forbids joining another one", &d1)
+        .await?;
     let name = body["name"].as_str().ok_or_else(|| Error::bad_request("name required"))?;
     let billing_email = body["billingEmail"].as_str().unwrap_or(&claims.email);
 
@@ -143,6 +146,7 @@ pub async fn delete_org(mut req: Request, env: &Env, org_id: &str) -> Result<Res
     db::execute(&d1, "DELETE FROM ciphers WHERE organization_uuid = ?1", &[db::val(org_id)]).await?;
     db::execute(&d1, "DELETE FROM users_organizations WHERE org_uuid = ?1", &[db::val(org_id)]).await?;
     db::execute(&d1, "DELETE FROM organization_api_key WHERE org_uuid = ?1", &[db::val(org_id)]).await?;
+    db::execute(&d1, "DELETE FROM event WHERE org_uuid = ?1", &[db::val(org_id)]).await?;
     db::execute(&d1, "DELETE FROM organizations WHERE uuid = ?1", &[db::val(org_id)]).await?;
 
     Response::ok("").map_err(|e| Error::internal(e.to_string()))

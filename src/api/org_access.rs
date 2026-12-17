@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use worker::{D1Database, Env, Request, Response};
 
 use crate::access::{self, CollectionAccess};
+use crate::api::events::{self, Actor};
+use crate::api::groups;
 use crate::api::vault::{d1, domain};
 use crate::auth::{self, LoginJwtClaims};
 use crate::db;
@@ -148,6 +150,12 @@ const GRANT_MEMBERS: &str = "INSERT OR REPLACE INTO users_collections
      SELECT uo.user_uuid, ?1, json_extract(g.value, '$.ro'), json_extract(g.value, '$.hp'), json_extract(g.value, '$.mg')
      FROM json_each(?2) g JOIN users_organizations uo ON uo.uuid = json_extract(g.value, '$.id') AND uo.org_uuid = ?3";
 
+/// Give the listed groups access to one collection.
+const GRANT_GROUPS: &str = "INSERT OR REPLACE INTO collections_groups
+     (collections_uuid, groups_uuid, read_only, hide_passwords, manage)
+     SELECT ?1, g.uuid, json_extract(j.value, '$.ro'), json_extract(j.value, '$.hp'), json_extract(j.value, '$.mg')
+     FROM json_each(?2) j JOIN groups g ON g.uuid = json_extract(j.value, '$.id') AND g.organizations_uuid = ?3";
+
 const REVOKE_ORG_COLLECTIONS: &str = "DELETE FROM users_collections WHERE user_uuid = ?1
      AND collection_uuid IN (SELECT uuid FROM collections WHERE org_uuid = ?2)";
 
@@ -164,6 +172,8 @@ struct MemberRow {
     access_all: i32,
     name: String,
     email: String,
+    two_factor: i32,
+    groups: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -175,7 +185,11 @@ struct GrantRow {
     manage: i32,
 }
 
-const MEMBERS: &str = "SELECT uo.uuid, uo.user_uuid, uo.atype, uo.status, uo.access_all, u.name, u.email
+const MEMBERS: &str = "SELECT uo.uuid, uo.user_uuid, uo.atype, uo.status, uo.access_all, u.name, u.email,
+         EXISTS (SELECT 1 FROM twofactor t WHERE t.user_uuid = uo.user_uuid AND t.enabled = 1 AND t.atype < 1000)
+             AS two_factor,
+         (SELECT json_group_array(gu.groups_uuid) FROM groups_users gu WHERE gu.users_organizations_uuid = uo.uuid)
+             AS groups
      FROM users_organizations uo JOIN users u ON u.uuid = uo.user_uuid WHERE uo.org_uuid = ?1";
 
 /// Every direct collection grant in an organization, keyed by membership.
@@ -211,20 +225,20 @@ fn member_json(m: &MemberRow, org_id: &str, grants: &[GrantRow]) -> Value {
         "name": m.name,
         "email": m.email,
         "type": client_type(m.atype),
-        "status": m.status,
+        "status": m.status.max(-1),
         "accessAll": m.access_all != 0,
         "permissions": {
             "createNewCollections": custom_all,
             "editAnyCollection": custom_all,
             "deleteAnyCollection": custom_all,
         },
-        "twoFactorEnabled": false,
+        "twoFactorEnabled": m.two_factor != 0,
         "resetPasswordEnrolled": false,
         "hasMasterPassword": true,
         "usesKeyConnector": false,
         "externalId": Value::Null,
         "collections": collections,
-        "groups": [],
+        "groups": m.groups.as_deref().and_then(|g| serde_json::from_str::<Value>(g).ok()).unwrap_or_else(|| json!([])),
         "object": "organizationUserUserDetails",
     })
 }
@@ -276,7 +290,7 @@ pub async fn get_member(req: Request, env: &Env, org_id: &str, member_id: &str) 
 
 /// PUT/POST /api/organizations/:org_id/users/:member_id
 pub async fn edit_member(mut req: Request, env: &Env, org_id: &str, member_id: &str) -> Result<Response> {
-    let (_, caller, d1) = member(&req, env, org_id).await?;
+    let (claims, caller, d1) = member(&req, env, org_id).await?;
     require_admin(&caller)?;
     let data = body(&mut req).await?;
     let (atype, access_all) = requested_role(&data)?;
@@ -302,7 +316,12 @@ pub async fn edit_member(mut req: Request, env: &Env, org_id: &str, member_id: &
             vec![db::val(&edited.user_uuid), db::val(&grants(&data["collections"])), db::val(org_id)],
         ));
     }
+    if data["groups"].is_array() {
+        statements.extend(groups::assign_to_groups(org_id, member_id, &data["groups"].to_string()));
+    }
     db::batch(&d1, statements).await?;
+    let actor = Actor::new(&req, env, &claims.sub);
+    actor.members(&d1, org_id, events::MEMBER_UPDATED, &[member_id.to_string()]).await;
     empty()
 }
 
@@ -335,6 +354,7 @@ pub async fn invite_member(mut req: Request, env: &Env, org_id: &str) -> Result<
         Organization::find_by_uuid(org_id, &d1).await?.ok_or_else(|| Error::not_found("Organization not found"))?;
     let grants = grants(&data["collections"]);
 
+    let mut invited = Vec::new();
     for email in &emails {
         let user = crate::models::User::find_by_email(email, &d1)
             .await?
@@ -362,14 +382,22 @@ pub async fn invite_member(mut req: Request, env: &Env, org_id: &str) -> Result<
             external_id: None,
         };
         membership.save(&d1).await?;
+        if data["groups"].is_array() {
+            db::batch(&d1, groups::assign_to_groups(org_id, &membership.uuid, &data["groups"].to_string())).await?;
+        }
+        invited.push(membership.uuid.clone());
         if !access_all {
             db::execute(&d1, GRANT_COLLECTIONS, &[db::val(&user.uuid), db::val(&grants), db::val(org_id)]).await?;
         }
         if mail {
+            // Accepting requires being logged in as the invited user; the link only needs a non-empty token.
+            let token = crate::crypto::get_random_string_alphanum(32);
             let _ =
-                crate::mail::send_org_invite(env, email, &org.name, &claims.email, "", org_id, &membership.uuid).await;
+                crate::mail::send_org_invite(env, email, &org.name, &claims.email, &token, org_id, &membership.uuid)
+                    .await;
         }
     }
+    Actor::new(&req, env, &claims.sub).members(&d1, org_id, events::MEMBER_INVITED, &invited).await;
     empty()
 }
 
@@ -393,7 +421,7 @@ pub async fn accept_invite(req: Request, env: &Env, org_id: &str, member_id: &st
 
 /// POST /api/organizations/:org_id/users/:member_id/confirm
 pub async fn confirm_member(mut req: Request, env: &Env, org_id: &str, member_id: &str) -> Result<Response> {
-    let (_, caller, d1) = member(&req, env, org_id).await?;
+    let (claims, caller, d1) = member(&req, env, org_id).await?;
     require_admin(&caller)?;
     let data = body(&mut req).await?;
     let key = data["key"].as_str().filter(|k| !k.is_empty()).ok_or_else(|| Error::bad_request("key required"))?;
@@ -404,12 +432,15 @@ pub async fn confirm_member(mut req: Request, env: &Env, org_id: &str, member_id
     if confirmed.atype == MEMBERSHIP_OWNER && caller.atype != MEMBERSHIP_OWNER {
         return Err(Error::unauthorized("Only owners can confirm owners"));
     }
+    crate::api::policies::check_joining(&confirmed, &d1).await?;
     db::execute(
         &d1,
         "UPDATE users_organizations SET status = ?1, akey = ?2 WHERE uuid = ?3",
         &[db::val_i32(MEMBERSHIP_CONFIRMED), db::val(key), db::val(member_id)],
     )
     .await?;
+    let actor = Actor::new(&req, env, &claims.sub);
+    actor.members(&d1, org_id, events::MEMBER_CONFIRMED, &[member_id.to_string()]).await;
     empty()
 }
 
@@ -419,6 +450,7 @@ async fn remove(m: &Membership, d1: &D1Database) -> Result<()> {
         d1,
         vec![
             (REVOKE_ORG_COLLECTIONS, vec![db::val(&m.user_uuid), db::val(&m.org_uuid)]),
+            ("DELETE FROM groups_users WHERE users_organizations_uuid = ?1", vec![db::val(&m.uuid)]),
             ("DELETE FROM users_organizations WHERE uuid = ?1", vec![db::val(&m.uuid)]),
         ],
     )
@@ -427,13 +459,15 @@ async fn remove(m: &Membership, d1: &D1Database) -> Result<()> {
 
 /// DELETE /api/organizations/:org_id/users/:member_id
 pub async fn delete_member(req: Request, env: &Env, org_id: &str, member_id: &str) -> Result<Response> {
-    let (_, caller, d1) = member(&req, env, org_id).await?;
+    let (claims, caller, d1) = member(&req, env, org_id).await?;
     require_admin(&caller)?;
     let removed = target(member_id, org_id, &d1).await?;
     if removed.atype == MEMBERSHIP_OWNER && caller.atype != MEMBERSHIP_OWNER {
         return Err(Error::unauthorized("Only owners can remove owners"));
     }
     remove(&removed, &d1).await?;
+    let actor = Actor::new(&req, env, &claims.sub);
+    actor.members(&d1, org_id, events::MEMBER_REMOVED, &[member_id.to_string()]).await;
     empty()
 }
 
@@ -490,6 +524,14 @@ pub async fn collection_details(req: Request, env: &Env, org_id: &str, only: Opt
     let collections = access::collections(&claims.sub, Some(org_id), &d1).await?;
     let members: Vec<MemberRow> = db::query_all(&d1, MEMBERS, &[db::val(org_id)]).await?;
     let grants = org_grants(org_id, &d1).await?;
+    let group_grants: Vec<GrantRow> = db::query_all(
+        &d1,
+        "SELECT cg.groups_uuid AS member_uuid, cg.collections_uuid AS collection_uuid,
+                cg.read_only, cg.hide_passwords, cg.manage
+         FROM collections_groups cg JOIN groups g ON g.uuid = cg.groups_uuid WHERE g.organizations_uuid = ?1",
+        &[db::val(org_id)],
+    )
+    .await?;
 
     let mut data: Vec<Value> = collections
         .iter()
@@ -499,7 +541,11 @@ pub async fn collection_details(req: Request, env: &Env, org_id: &str, only: Opt
             let mut json = c.to_json();
             json["assigned"] = json!(c.assigned != 0);
             json["users"] = json!(collection_users(&c.uuid, &grants, &members));
-            json["groups"] = json!([]);
+            json["groups"] = group_grants
+                .iter()
+                .filter(|g| g.collection_uuid == c.uuid)
+                .map(|g| grant_json(&g.member_uuid, g))
+                .collect();
             json["unmanaged"] = json!(false);
             json["object"] = json!("collectionAccessDetails");
             json
@@ -539,9 +585,12 @@ pub async fn create_collection(mut req: Request, env: &Env, org_id: &str) -> Res
                 vec![db::val(&uuid), db::val(org_id), db::val(name), db::val_opt(&external_id)],
             ),
             (GRANT_MEMBERS, vec![db::val(&uuid), db::val(&grants(&data["users"])), db::val(org_id)]),
+            (GRANT_GROUPS, vec![db::val(&uuid), db::val(&grants(&data["groups"])), db::val(org_id)]),
         ],
     )
     .await?;
+    let actor = Actor::new(&req, env, &claims.sub);
+    actor.collections(&d1, org_id, events::COLLECTION_CREATED, std::slice::from_ref(&uuid)).await;
     respond(&managed(&claims.sub, org_id, &uuid, &d1).await?.to_json())
 }
 
@@ -561,7 +610,13 @@ pub async fn update_collection(mut req: Request, env: &Env, org_id: &str, col_id
         statements.push(("DELETE FROM users_collections WHERE collection_uuid = ?1", vec![db::val(col_id)]));
         statements.push((GRANT_MEMBERS, vec![db::val(col_id), db::val(&grants(&data["users"])), db::val(org_id)]));
     }
+    if data["groups"].is_array() {
+        statements.push(("DELETE FROM collections_groups WHERE collections_uuid = ?1", vec![db::val(col_id)]));
+        statements.push((GRANT_GROUPS, vec![db::val(col_id), db::val(&grants(&data["groups"])), db::val(org_id)]));
+    }
     db::batch(&d1, statements).await?;
+    let actor = Actor::new(&req, env, &claims.sub);
+    actor.collections(&d1, org_id, events::COLLECTION_UPDATED, &[col_id.to_string()]).await;
     respond(&collection.to_json())
 }
 
@@ -586,5 +641,7 @@ pub async fn delete_collection(req: Request, env: &Env, org_id: &str, col_id: &s
         .collect(),
     )
     .await?;
+    let actor = Actor::new(&req, env, &claims.sub);
+    actor.collections(&d1, org_id, events::COLLECTION_DELETED, &[col_id.to_string()]).await;
     empty()
 }

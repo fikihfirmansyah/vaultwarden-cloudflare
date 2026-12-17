@@ -6,11 +6,13 @@ mod error;
 mod access;
 mod api;
 mod auth;
+mod cleanup;
 mod crypto;
 mod db;
 mod mail;
 mod models;
 mod notifications;
+mod push;
 mod rate_limit;
 mod storage;
 mod util;
@@ -101,6 +103,25 @@ async fn check_session(req: &Request, env: &Env, path: &str) -> error::Result<()
     auth::validate_session(&claims, &d1).await
 }
 
+/// Hand a WebSocket upgrade over to the Durable Object with this name.
+async fn connect_hub(env: &Env, name: &str) -> error::Result<Response> {
+    let namespace =
+        env.durable_object("NOTIFICATION_HUB").map_err(|e| error::Error::internal(format!("DO binding error: {e}")))?;
+    let id = namespace.id_from_name(name).map_err(|e| error::Error::internal(format!("DO id error: {e}")))?;
+    let stub = id.get_stub().map_err(|e| error::Error::internal(format!("DO stub error: {e}")))?;
+
+    // The runtime only lets a WebSocket response answer a request marked as an upgrade.
+    let mut do_req = Request::new("https://do-internal/ws", Method::Get)
+        .map_err(|e| error::Error::internal(format!("DO request error: {e}")))?;
+    do_req
+        .headers_mut()
+        .map_err(|e| error::Error::internal(format!("DO request error: {e}")))?
+        .set("Upgrade", "websocket")
+        .map_err(|e| error::Error::internal(format!("DO request error: {e}")))?;
+
+    stub.fetch_with_request(do_req).await.map_err(|e| error::Error::internal(format!("DO fetch error: {e}")))
+}
+
 async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker::Url) -> error::Result<Response> {
     // =========================================================================
     // Identity routes (/identity/...)
@@ -149,29 +170,7 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
             let d1 = env.d1("DB").map_err(|e| error::Error::internal(format!("D1 binding error: {e}")))?;
             auth::validate_session(&claims, &d1).await?;
 
-            // Forward to the user's Durable Object for WebSocket handling
-            let namespace = env
-                .durable_object("NOTIFICATION_HUB")
-                .map_err(|e| error::Error::internal(format!("DO binding error: {e}")))?;
-            let id =
-                namespace.id_from_name(&claims.sub).map_err(|e| error::Error::internal(format!("DO id error: {e}")))?;
-            let stub = id.get_stub().map_err(|e| error::Error::internal(format!("DO stub error: {e}")))?;
-
-            // The runtime only lets a WebSocket response answer a request marked as an upgrade.
-            let mut do_req = Request::new("https://do-internal/ws", Method::Get)
-                .map_err(|e| error::Error::internal(format!("DO request error: {e}")))?;
-            do_req
-                .headers_mut()
-                .map_err(|e| error::Error::internal(format!("DO request error: {e}")))?
-                .set("Upgrade", "websocket")
-                .map_err(|e| error::Error::internal(format!("DO request error: {e}")))?;
-
-            let resp = stub
-                .fetch_with_request(do_req)
-                .await
-                .map_err(|e| error::Error::internal(format!("DO fetch error: {e}")))?;
-
-            return Ok(resp);
+            return connect_hub(env, &claims.sub).await;
         } else {
             return Err(error::Error::unauthorized("access_token required"));
         }
@@ -190,7 +189,15 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
         return Response::from_json(&response).map_err(|e| error::Error::internal(e.to_string()));
     }
     if path == "/notifications/anonymous-hub" || path == "/notifications/anonymous-hub/" {
-        // Anonymous hub is not supported, return negotiate response pointing to WebSocket
+        // Clients waiting for "log in with device" connect here with the request id.
+        let token = url.query_pairs().find(|(k, _)| k.eq_ignore_ascii_case("token")).map(|(_, v)| v.to_string());
+        if let (Method::Get, Some(token)) = (&method, token) {
+            let d1 = env.d1("DB").map_err(|e| error::Error::internal(format!("D1 binding error: {e}")))?;
+            if api::auth_requests::AuthRequest::find(&token, &d1).await?.is_none() {
+                return Err(error::Error::unauthorized("Unknown request"));
+            }
+            return connect_hub(env, &api::auth_requests::hub_name(&token)).await;
+        }
         if method == Method::Post || path.contains("negotiate") {
             let response = json!({
                 "negotiateVersion": 1,
@@ -209,6 +216,11 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
     }
     if path == "/api/now" {
         return api::core::now();
+    }
+    if method == Method::Get {
+        if let Some(domain) = path.strip_prefix("/icons/").and_then(|p| p.strip_suffix("/icon.png")) {
+            return api::icons::icon(env, domain).await;
+        }
     }
     if path == "/api/config" {
         return api::core::config(env);
@@ -329,6 +341,20 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
     }
     if path == "/api/ciphers/organization-details" && method == Method::Get {
         return api::ciphers::organization_details(req, env).await;
+    }
+    if (path == "/events/collect" || path == "/api/collect") && method == Method::Post {
+        return api::events::collect(req, env).await;
+    }
+    if method == Method::Get {
+        if let Some(id) = path.strip_prefix("/api/ciphers/").and_then(|p| p.strip_suffix("/events")) {
+            return api::events::cipher(req, env, id).await;
+        }
+    }
+    if path == "/api/ciphers/import-organization" && method == Method::Post {
+        return api::org_admin::import(req, env).await;
+    }
+    if path == "/api/ciphers/bulk-collections" && method == Method::Post {
+        return api::org_admin::bulk_collections(req, env).await;
     }
     if path == "/api/ciphers/import" && method == Method::Post {
         return api::ciphers::import(req, env).await;
@@ -478,6 +504,34 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
     if path == "/api/two-factor/disable" && (method == Method::Post || method == Method::Put) {
         return api::twofactor::disable_twofactor(req, env).await;
     }
+    if path == "/api/two-factor/authenticator" && method == Method::Delete {
+        return api::twofactor::disable_authenticator(req, env).await;
+    }
+    if path == "/api/two-factor/get-yubikey" && method == Method::Post {
+        return api::otp_providers::get_yubikey(req, env).await;
+    }
+    if path == "/api/two-factor/yubikey" && (method == Method::Post || method == Method::Put) {
+        return api::otp_providers::put_yubikey(req, env).await;
+    }
+    if path == "/api/two-factor/get-duo" && method == Method::Post {
+        return api::otp_providers::get_duo(req, env).await;
+    }
+    if path == "/api/two-factor/duo" && (method == Method::Post || method == Method::Put) {
+        return api::otp_providers::put_duo(req, env).await;
+    }
+    if path == "/api/two-factor/get-webauthn" && method == Method::Post {
+        return api::webauthn::get(req, env).await;
+    }
+    if path == "/api/two-factor/get-webauthn-challenge" && method == Method::Post {
+        return api::webauthn::challenge(req, env).await;
+    }
+    if path == "/api/two-factor/webauthn" {
+        return match method {
+            Method::Post | Method::Put => api::webauthn::register(req, env).await,
+            Method::Delete => api::webauthn::delete(req, env).await,
+            _ => Err(error::Error::new("Method not allowed", 405)),
+        };
+    }
     if path == "/api/two-factor/get-recover" && method == Method::Post {
         return api::twofactor::get_recover(req, env).await;
     }
@@ -580,8 +634,47 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
                     return api::organizations::get_org_keys(req, env, &org_id).await;
                 }
                 Some("users") => {
+                    use api::org_admin::{change_members, MemberAction};
                     let user_sub = path_segment(path, "/api/organizations/", 2);
+                    let action_name = path_segment(path, "/api/organizations/", 3);
+                    let put_or_post = method == Method::Put || method == Method::Post;
                     match user_sub.as_deref() {
+                        Some("public-keys") if method == Method::Post => {
+                            return api::org_admin::public_keys(req, env, &org_id).await;
+                        }
+                        Some("confirm") if method == Method::Post => {
+                            return api::org_admin::confirm(req, env, &org_id).await;
+                        }
+                        Some("reinvite") if method == Method::Post => {
+                            return api::org_admin::reinvite(req, env, &org_id, None).await;
+                        }
+                        Some("revoke") if put_or_post => {
+                            return change_members(req, env, &org_id, MemberAction::Revoke, None).await;
+                        }
+                        Some("restore") if put_or_post => {
+                            return change_members(req, env, &org_id, MemberAction::Restore, None).await;
+                        }
+                        None if method == Method::Delete => {
+                            return change_members(req, env, &org_id, MemberAction::Remove, None).await;
+                        }
+                        Some(member_id) if action_name.as_deref() == Some("events") && method == Method::Get => {
+                            return api::events::member(req, env, &org_id, member_id).await;
+                        }
+                        Some(member_id) if action_name.as_deref() == Some("groups") && method == Method::Get => {
+                            return api::groups::of_member(req, env, &org_id, member_id).await;
+                        }
+                        Some(member_id) if action_name.as_deref() == Some("groups") && put_or_post => {
+                            return api::groups::set_of_member(req, env, &org_id, member_id).await;
+                        }
+                        Some(member_id) if action_name.as_deref() == Some("reinvite") && method == Method::Post => {
+                            return api::org_admin::reinvite(req, env, &org_id, Some(member_id)).await;
+                        }
+                        Some(member_id) if action_name.as_deref() == Some("revoke") && put_or_post => {
+                            return change_members(req, env, &org_id, MemberAction::Revoke, Some(member_id)).await;
+                        }
+                        Some(member_id) if action_name.as_deref() == Some("restore") && put_or_post => {
+                            return change_members(req, env, &org_id, MemberAction::Restore, Some(member_id)).await;
+                        }
                         Some("invite") if method == Method::Post => {
                             return api::org_access::invite_member(req, env, &org_id).await;
                         }
@@ -649,6 +742,7 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
                         }
                         None => {
                             return match method {
+                                Method::Delete => api::org_admin::delete_collections(req, env, &org_id).await,
                                 Method::Get => api::org_access::get_collections(req, env, &org_id).await,
                                 Method::Post => api::org_access::create_collection(req, env, &org_id).await,
                                 _ => Err(error::Error::new("Method not allowed", 405)),
@@ -656,10 +750,64 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
                         }
                     }
                 }
-                Some("policies") if method == Method::Get => {
-                    // Return empty policies list
-                    let response = json!({"data": [], "object": "list", "continuationToken": Value::Null});
-                    return Response::from_json(&response).map_err(|e| error::Error::internal(e.to_string()));
+                Some("policies") => {
+                    let kind = path_segment(path, "/api/organizations/", 2);
+                    match kind.as_deref() {
+                        None if method == Method::Get => return api::policies::list(req, env, &org_id).await,
+                        // Asked while accepting an invitation; the policies arrive with sync after joining.
+                        Some("token") if method == Method::Get => {
+                            let response = json!({"data": [], "object": "list", "continuationToken": Value::Null});
+                            return Response::from_json(&response).map_err(|e| error::Error::internal(e.to_string()));
+                        }
+                        Some(kind) if method == Method::Get => {
+                            return api::policies::get(req, env, &org_id, kind).await;
+                        }
+                        Some(kind) if method == Method::Put || method == Method::Post => {
+                            return api::policies::put(req, env, &org_id, kind).await;
+                        }
+                        _ => {}
+                    }
+                }
+                Some("events") if method == Method::Get => {
+                    return api::events::organization(req, env, &org_id).await;
+                }
+                Some("groups") => {
+                    let group = path_segment(path, "/api/organizations/", 2);
+                    let action = path_segment(path, "/api/organizations/", 3);
+                    let put_or_post = method == Method::Put || method == Method::Post;
+                    match (group.as_deref(), action.as_deref()) {
+                        (None, _) if method == Method::Get => {
+                            return api::groups::list(req, env, &org_id, false).await;
+                        }
+                        (None, _) if method == Method::Post => {
+                            return api::groups::save(req, env, &org_id, None).await;
+                        }
+                        (None, _) if method == Method::Delete => {
+                            return api::groups::delete(req, env, &org_id, None).await;
+                        }
+                        (Some("details"), None) if method == Method::Get => {
+                            return api::groups::list(req, env, &org_id, true).await;
+                        }
+                        (Some(id), None | Some("details")) if method == Method::Get => {
+                            return api::groups::get(req, env, &org_id, id).await;
+                        }
+                        (Some(id), None) if put_or_post => {
+                            return api::groups::save(req, env, &org_id, Some(id)).await;
+                        }
+                        (Some(id), None) if method == Method::Delete => {
+                            return api::groups::delete(req, env, &org_id, Some(id)).await;
+                        }
+                        (Some(id), Some("delete")) if method == Method::Post => {
+                            return api::groups::delete(req, env, &org_id, Some(id)).await;
+                        }
+                        (Some(id), Some("users")) if method == Method::Get => {
+                            return api::groups::members(req, env, &org_id, id).await;
+                        }
+                        (Some(id), Some("users")) if put_or_post => {
+                            return api::groups::set_members(req, env, &org_id, id).await;
+                        }
+                        _ => {}
+                    }
                 }
                 Some("billing") => {
                     let response = json!({"object": "billingMetadata"});
@@ -767,41 +915,6 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
     }
 
     // =========================================================================
-    // API: Events (collect + list)
-    // =========================================================================
-    if path == "/api/collect" && method == Method::Post {
-        // Require authentication for event collection
-        let domain_for_events = env.var("DOMAIN").map(|v| v.to_string()).unwrap_or_default();
-        let _event_claims = auth::get_auth_user(&req, &domain_for_events, env)
-            .map_err(|_| error::Error::unauthorized("Authentication required"))?;
-        // Store client-reported events in D1
-        if let Ok(d1) = env.d1("DB") {
-            if let Ok(mut req) = Ok::<Request, error::Error>(req) {
-                if let Ok(body) = req.json::<Vec<Value>>().await {
-                    for event in body {
-                        let _ = db::execute(
-                            &d1,
-                            "INSERT INTO event (uuid, event_type, user_uuid, cipher_uuid, event_date, ip_address, device_type)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                            &[
-                                db::val(&util::get_uuid()),
-                                db::val_i32(event["type"].as_i64().unwrap_or(0) as i32),
-                                db::val_opt(&event["userId"].as_str().map(|s| s.to_string())),
-                                db::val_opt(&event["cipherId"].as_str().map(|s| s.to_string())),
-                                db::val(&event["date"].as_str().unwrap_or(&util::now_utc()).to_string()),
-                                db::val_opt(&None::<String>),
-                                db::val_opt_i32(event["deviceType"].as_i64().map(|n| n as i32)),
-                            ],
-                        ).await;
-                    }
-                }
-                return Response::ok("").map_err(|e| error::Error::internal(e.to_string()));
-            }
-        }
-        return Response::ok("").map_err(|e| error::Error::internal(e.to_string()));
-    }
-
-    // =========================================================================
     // API: Misc endpoints for client compatibility
     // =========================================================================
     if path == "/api/accounts/set-password" && method == Method::Post {
@@ -857,22 +970,44 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
         return api::accounts::delete_account(req, env).await;
     }
     // Features this server does not have: answer with an empty list instead of 404.
-    if matches!(path, "/api/webauthn" | "/api/auth-requests" | "/api/auth-requests/pending" | "/api/policies")
-        && method == Method::Get
-    {
+    if matches!(path, "/api/webauthn" | "/api/policies") && method == Method::Get {
         let response = json!({"data": [], "object": "list", "continuationToken": Value::Null});
         return Response::from_json(&response).map_err(|e| error::Error::internal(e.to_string()));
     }
-    // Push tokens of mobile apps: push is not supported, accept and ignore.
-    if path.starts_with("/api/devices/identifier/") && (path.ends_with("/token") || path.ends_with("/clear-token")) {
-        return Response::ok("").map_err(|e| error::Error::internal(e.to_string()));
+    // Push tokens of mobile apps. Accepted and ignored while push is off.
+    if let Some(rest) = path.strip_prefix("/api/devices/identifier/") {
+        if method == Method::Put || method == Method::Post {
+            if rest.ends_with("/token") {
+                return push::set_token(req, env).await;
+            }
+            if let Some(id) = rest.strip_suffix("/clear-token") {
+                return push::clear_token(req, env, id).await;
+            }
+        }
     }
     if path == "/api/tasks" && method == Method::Get {
         let response = json!({"data": [], "object": "list", "continuationToken": Value::Null});
         return Response::from_json(&response).map_err(|e| error::Error::internal(e.to_string()));
     }
     if path == "/api/devices/knowndevice" && method == Method::Get {
-        return Response::ok("false").map_err(|e| error::Error::internal(e.to_string()));
+        return api::auth_requests::known_device(req, env).await;
+    }
+    if (path == "/api/auth-requests" || path == "/api/auth-requests/pending") && method == Method::Get {
+        return api::auth_requests::pending(req, env).await;
+    }
+    if path == "/api/auth-requests" && method == Method::Post {
+        return api::auth_requests::create(req, env).await;
+    }
+    if let Some(rest) = path.strip_prefix("/api/auth-requests/") {
+        if let Some(id) = rest.strip_suffix("/response") {
+            if method == Method::Get {
+                return api::auth_requests::response(req, env, id).await;
+            }
+        } else if method == Method::Get {
+            return api::auth_requests::get(req, env, rest).await;
+        } else if method == Method::Put {
+            return api::auth_requests::respond(req, env, rest).await;
+        }
     }
     if path == "/api/accounts/key-management/rotate-user-account-keys" && method == Method::Post {
         return api::keys::rotate(req, env).await;
@@ -886,10 +1021,6 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
             return api::accounts::get_device(req, env, &id).await;
         }
     }
-    if path.starts_with("/api/organizations/") && path.contains("/events") && method == Method::Get {
-        let response = json!({"data": [], "object": "list", "continuationToken": Value::Null});
-        return Response::from_json(&response).map_err(|e| error::Error::internal(e.to_string()));
-    }
     if path == "/api/hibp/breach" && method == Method::Get {
         return Response::from_json(&json!([])).map_err(|e| error::Error::internal(e.to_string()));
     }
@@ -902,6 +1033,9 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
     // =========================================================================
     // GET /admin is served by CF Pages (web-vault/admin.html)
     // Only POST /admin (login API) is handled by the Worker
+    if path == "/admin" && method == Method::Get {
+        return api::admin::page(env);
+    }
     if path == "/admin" && method == Method::Post {
         return api::admin::admin_login(req, env).await;
     }
@@ -1003,53 +1137,7 @@ async fn route(req: Request, env: &Env, path: &str, method: Method, url: &worker
 /// Scheduled event handler for cleanup jobs (cron triggers).
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
-    // Cleanup expired sends, trashed ciphers, etc.
-    if let Ok(d1) = env.d1("DB") {
-        let _ = db::execute(
-            &d1,
-            "DELETE FROM rate_limits WHERE reset_at < ?1",
-            &[db::val_i64(chrono::Utc::now().timestamp())],
-        )
-        .await;
-        let now = util::now_utc();
-
-        // Purge sends past deletion date
-        let _ = db::execute(&d1, "DELETE FROM sends WHERE deletion_date < ?1", &[db::val(&now)]).await;
-
-        // Purge trashed ciphers older than 30 days
-        let thirty_days_ago = chrono::Utc::now()
-            .checked_sub_signed(chrono::Duration::days(30))
-            .map(|d| d.format("%Y-%m-%dT%H:%M:%S%.6f").to_string())
-            .unwrap_or_default();
-
-        if !thirty_days_ago.is_empty() {
-            // Delete related records for old trashed ciphers
-            let _ = db::execute(
-                &d1,
-                "DELETE FROM folders_ciphers WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ?1)",
-                &[db::val(&thirty_days_ago)],
-            ).await;
-            let _ = db::execute(
-                &d1,
-                "DELETE FROM favorites WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ?1)",
-                &[db::val(&thirty_days_ago)],
-            ).await;
-            let _ = db::execute(
-                &d1,
-                "DELETE FROM ciphers_collections WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ?1)",
-                &[db::val(&thirty_days_ago)],
-            ).await;
-            let _ = db::execute(
-                &d1,
-                "DELETE FROM attachments WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ?1)",
-                &[db::val(&thirty_days_ago)],
-            ).await;
-            let _ = db::execute(
-                &d1,
-                "DELETE FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
-                &[db::val(&thirty_days_ago)],
-            )
-            .await;
-        }
+    if let Err(e) = cleanup::run(&env).await {
+        console_error!("Scheduled cleanup failed: {}", e.message);
     }
 }

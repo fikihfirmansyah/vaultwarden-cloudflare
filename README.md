@@ -86,7 +86,7 @@ DOMAIN = "https://vaultwarden.your-subdomain.workers.dev"
 SIGNUPS_ALLOWED = "true"
 ```
 
-For the web vault, extract a release of [bw_web_builds](https://github.com/dani-garcia/bw_web_builds/releases) into `web-vault/build` (deploy fails if the folder is missing; remove `[assets]` to run without a web UI).
+The web vault is downloaded from [bw_web_builds](https://github.com/dani-garcia/bw_web_builds/releases) during the build and checked against a pinned SHA-256 (`web-vault/fetch.mjs`).
 
 ### 3. Set Secrets
 
@@ -116,22 +116,22 @@ In any Bitwarden client, go to **Settings → Self-hosted** and set the server U
 
 | Category | Supported |
 |----------|-----------|
-| **Identity** | Login (password, refresh, API key, SSO), prelogin, register |
-| **2FA** | TOTP authenticator, email, recovery codes |
+| **Identity** | Login (password, refresh, API key, SSO, another device), prelogin, register |
+| **2FA** | TOTP authenticator, email, passkeys / security keys (WebAuthn), YubiKey OTP, Duo Universal Prompt, recovery codes |
 | **SSO/OIDC** | Authorization code flow with PKCE, auto-create users |
 | **Accounts** | Profile, password, email and KDF changes, key rotation, API key, devices, delete |
 | **Vault** | Sync, ciphers (bulk actions, import, purge, trash, archive, share), folders |
 | **Sends** | Text and file, password, expiration |
 | **Attachments** | R2 or KV |
-| **Organizations** | Members, roles, collections with read-only / hide-password / manage permissions |
+| **Organizations** | Members, roles, groups, collections with read-only / hide-password / manage permissions, policies, import, bulk actions, event log |
 | **Emergency Access** | Invite, accept, confirm, initiate, approve, reject, view, takeover |
-| **Other** | WebSocket push, email (Cloudflare, Resend, SendGrid, Mailgun), admin API, events |
+| **Other** | WebSocket notifications, mobile push, website icons, email (Cloudflare, Resend, SendGrid, Mailgun), admin page at `/admin` |
 
-Scheduled cleanup (expired Sends, old trash) runs only if you enable `[triggers]` in your config.
+A cron job (`[triggers]`, every 6 hours) removes expired Sends, stale login data and, if configured, old trash and old events.
 
 ### Not implemented
 
-Groups, organization policies, organization import, passkeys / WebAuthn, YubiKey, Duo, and login with device. There is no admin web page, only the admin API.
+Passkeys for logging in without a password (only as a second factor), SMTP (use an HTTP mail API or Cloudflare), Key Connector, SCIM / directory sync, and push for sends and organization items.
 
 ## Configuration Reference
 
@@ -153,6 +153,13 @@ Groups, organization policies, organization import, passkeys / WebAuthn, YubiKey
 | `SSO_AUTHORITY` | - | OIDC issuer URL |
 | `CORS_ALLOWED_ORIGIN` | `DOMAIN` | CORS allowed origin |
 | `MAILGUN_DOMAIN` | - | Mailgun sending domain |
+| `ICON_SERVICE` | `"duckduckgo"` | Website icons, or `"none"`. The Worker fetches them, so DuckDuckGo sees the domain names, not your address |
+| `TRASH_AUTO_DELETE_DAYS` | unset (keep) | Permanently delete trashed items after this many days |
+| `ORG_EVENTS_ENABLED` | `"false"` | Record the organization event log (costs extra D1 writes) |
+| `EVENTS_DAYS_RETAIN` | unset (keep) | Delete events older than this many days |
+| `PUSH_ENABLED` | `"false"` | Mobile push, see [Mobile push](#mobile-push) |
+| `PUSH_INSTALLATION_ID` | - | Installation id from bitwarden.com/host |
+| `YUBICO_CLIENT_ID` | - | Enables YubiKey OTP together with `YUBICO_SECRET_KEY` |
 
 ### Inviting people while signups are closed
 
@@ -174,6 +181,8 @@ Organization invites only work for people who already have an account.
 | `ADMIN_TOKEN` | Admin panel authentication token |
 | `MAIL_API_KEY` | API key for Resend/SendGrid/Mailgun |
 | `SSO_CLIENT_SECRET` | OIDC client secret |
+| `PUSH_INSTALLATION_KEY` | Installation key for mobile push |
+| `YUBICO_SECRET_KEY` | Yubico API secret key |
 
 ### Bindings
 
@@ -187,6 +196,8 @@ Organization invites only work for people who already have an account.
 ## Email Setup
 
 ### Cloudflare Email Workers (Free)
+On the Free plan, Cloudflare only delivers to addresses you have verified as destinations. To mail anyone else, use an HTTP API below.
+
 1. Enable Email Routing on your domain
 2. Uncomment `[[send_email]]` in `wrangler.local.toml`
 3. Set `MAIL_ENABLED = "true"`, `MAIL_BACKEND = "cloudflare"`
@@ -198,6 +209,31 @@ npx wrangler secret put MAIL_API_KEY -c wrangler.local.toml
 Set `MAIL_BACKEND` to `resend`, `sendgrid`, or `mailgun`.
 
 When email cannot be sent, organization invites are accepted automatically and only need to be confirmed.
+
+## Mobile push
+
+The mobile apps receive changes instantly through Bitwarden's push relay, which gets ids and dates, never vault contents. Request a free installation id and key at https://bitwarden.com/host, then:
+
+```bash
+npx wrangler secret put PUSH_INSTALLATION_KEY -c wrangler.local.toml
+```
+```toml
+PUSH_ENABLED = "true"
+PUSH_INSTALLATION_ID = "your-installation-id"
+```
+
+EU installations also set `PUSH_RELAY_URI = "https://push.bitwarden.eu"` and `PUSH_IDENTITY_URI = "https://identity.bitwarden.eu"`. Log out and in again on the phone afterwards.
+
+## Second factors
+
+Passkeys / security keys and authenticator apps need no setup. Set them up in the web vault under **Settings → Security → Two-step login**.
+
+- **YubiKey OTP:** get a client id and key at https://upgrade.yubico.com/getapikey/, set `YUBICO_CLIENT_ID` and the `YUBICO_SECRET_KEY` secret.
+- **Duo:** enter the client id, client secret and API host of your Duo application in the web vault.
+
+## Admin page
+
+Open `https://your-domain/admin` and enter `ADMIN_TOKEN` to manage users and organizations.
 
 ## SSO/OIDC Setup
 
@@ -246,7 +282,7 @@ npm run test:full   # once the server is up
 - **Zero-knowledge**: All encryption/decryption happens client-side
 - **Double-hashed passwords**: client PBKDF2/Argon2, then server PBKDF2 (`PASSWORD_ITERATIONS`)
 - **RSA-256 JWTs**: Private key stored as Cloudflare secret
-- **2FA enforcement**: TOTP + email verified during login flow
+- **2FA enforcement**: every enabled second factor is verified during login
 - **Access control**: per-cipher ownership, organization roles and collection permissions
 - **Rate limits**: 10 attempts per 15 minutes for login/2FA, Send passwords and the admin token
 - **TOTP**: each code is accepted once

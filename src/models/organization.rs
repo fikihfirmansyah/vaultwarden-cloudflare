@@ -72,7 +72,7 @@ impl Organization {
             "use2fa": true,
             "useDirectory": false,
             "useEvents": false,
-            "useGroups": false,
+            "useGroups": true,
             "useTotp": true,
             "usePolicies": true,
             "useApi": false,

@@ -253,6 +253,13 @@ impl User {
             &[db::val(uuid)],
         )
         .await?;
+        let _ = db::execute(
+            d1,
+            "DELETE FROM groups_users WHERE users_organizations_uuid IN
+             (SELECT uuid FROM users_organizations WHERE user_uuid = ?1)",
+            &[db::val(uuid)],
+        )
+        .await;
         for table in &[
             "ciphers",
             "folders",

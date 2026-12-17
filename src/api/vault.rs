@@ -137,7 +137,7 @@ impl Views {
             hide_passwords: i32,
             manage: i32,
         }
-        const FULL: &str = "(uo.atype IN (0, 1) OR uo.access_all = 1)";
+        const FULL: &str = crate::access::FULL_ACCESS;
         let links: Vec<Link> = db::query_all(
             d1,
             &format!(
@@ -149,7 +149,7 @@ impl Views {
                  JOIN collections col ON col.uuid = cc.collection_uuid
                  JOIN ciphers x ON x.uuid = cc.cipher_uuid AND x.organization_uuid = col.org_uuid
                  JOIN users_organizations uo ON uo.org_uuid = col.org_uuid AND uo.user_uuid = ?1 AND uo.status = 2
-                 LEFT JOIN users_collections uc ON uc.collection_uuid = col.uuid AND uc.user_uuid = ?1
+                 LEFT JOIN effective_collections uc ON uc.collection_uuid = col.uuid AND uc.user_uuid = ?1
                  WHERE ({FULL} OR uc.user_uuid IS NOT NULL) AND (?2 IS NULL OR cc.cipher_uuid = ?2)"
             ),
             &params,

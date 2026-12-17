@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use worker::{D1Database, Env, Request, Response};
 
 use crate::access::{cipher_filter, Level};
+use crate::api::events::{self, Actor};
 use crate::api::vault::{accessible_cipher, cipher_json, d1, domain, AttachmentRow, Views};
 use crate::auth::{self, LoginJwtClaims};
 use crate::db;
@@ -96,7 +97,8 @@ async fn writable_collections(user_uuid: &str, org_uuid: &str, d1: &D1Database) 
         "SELECT c.uuid AS id FROM collections c
          JOIN users_organizations uo ON uo.org_uuid = c.org_uuid
          WHERE c.org_uuid = ?2 AND uo.user_uuid = ?1 AND uo.status = 2
-           AND (uo.atype IN (0, 1) OR uo.access_all = 1 OR EXISTS (SELECT 1 FROM users_collections uc
+           AND (EXISTS (SELECT 1 FROM org_full_access f WHERE f.user_uuid = ?1 AND f.org_uuid = ?2)
+                OR EXISTS (SELECT 1 FROM effective_collections uc
                 WHERE uc.user_uuid = ?1 AND uc.collection_uuid = c.uuid AND uc.read_only = 0))",
         &[db::val(user_uuid), db::val(org_uuid)],
     )
@@ -117,8 +119,7 @@ async fn require_member(user_uuid: &str, org_uuid: &str, d1: &D1Database) -> Res
 async fn has_full_access(user_uuid: &str, org_uuid: &str, d1: &D1Database) -> Result<bool> {
     let member: Option<Value> = db::query_one(
         d1,
-        "SELECT uuid FROM users_organizations WHERE user_uuid = ?1 AND org_uuid = ?2 AND status = 2
-         AND (atype IN (0, 1) OR access_all = 1)",
+        "SELECT org_uuid FROM org_full_access WHERE user_uuid = ?1 AND org_uuid = ?2",
         &[db::val(user_uuid), db::val(org_uuid)],
     )
     .await?;
@@ -158,6 +159,11 @@ pub async fn list(req: Request, env: &Env) -> Result<Response> {
     list_of(ciphers.iter().map(|c| views.json(c, env)).collect::<Result<_>>()?)
 }
 
+async fn forbid_personal(user_uuid: &str, d1: &D1Database) -> Result<()> {
+    let message = "An organization policy requires new items to belong to the organization";
+    crate::api::policies::forbid(user_uuid, crate::api::policies::PERSONAL_OWNERSHIP, message, d1).await
+}
+
 /// GET /api/ciphers/:uuid
 pub async fn get(req: Request, env: &Env, uuid: &str) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
@@ -168,6 +174,7 @@ pub async fn get(req: Request, env: &Env, uuid: &str) -> Result<Response> {
 /// POST /api/ciphers, /api/ciphers/create and /api/ciphers/admin
 pub async fn create(mut req: Request, env: &Env) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
+    let actor = Actor::new(&req, env, &claims.sub);
     let request = body(&mut req).await?;
     // Organization items arrive as {cipher, collectionIds}.
     let data = if request["cipher"].is_object() {
@@ -192,7 +199,10 @@ pub async fn create(mut req: Request, env: &Env) -> Result<Response> {
             }
             cipher.organization_uuid = Some(org.to_string());
         }
-        None => cipher.user_uuid = Some(claims.sub.clone()),
+        None => {
+            forbid_personal(&claims.sub, &d1).await?;
+            cipher.user_uuid = Some(claims.sub.clone());
+        }
     }
     let folder_id = data["folderId"].as_str().filter(|f| !f.is_empty());
     check_folder(folder_id, &claims.sub, &d1).await?;
@@ -214,6 +224,7 @@ pub async fn create(mut req: Request, env: &Env) -> Result<Response> {
         Favorite::set(&claims.sub, &cipher.uuid, favorite, &d1).await?;
     }
 
+    actor.ciphers(&d1, events::CIPHER_CREATED, &json!([cipher.uuid]).to_string()).await;
     changed(env, &claims, &cipher, UpdateType::SyncCipherCreate).await;
     respond(&cipher_json(&cipher.uuid, &claims.sub, env, &d1).await?)
 }
@@ -221,6 +232,7 @@ pub async fn create(mut req: Request, env: &Env) -> Result<Response> {
 /// PUT /api/ciphers/:uuid
 pub async fn update(mut req: Request, env: &Env, uuid: &str) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
+    let actor = Actor::new(&req, env, &claims.sub);
     let mut cipher = accessible_cipher(uuid, &claims.sub, Level::Write, &d1).await?;
     let data = body(&mut req).await?;
 
@@ -239,6 +251,7 @@ pub async fn update(mut req: Request, env: &Env, uuid: &str) -> Result<Response>
         Favorite::set(&claims.sub, uuid, favorite, &d1).await?;
     }
 
+    actor.ciphers(&d1, events::CIPHER_UPDATED, &json!([uuid]).to_string()).await;
     changed(env, &claims, &cipher, UpdateType::SyncCipherUpdate).await;
     respond(&cipher_json(uuid, &claims.sub, env, &d1).await?)
 }
@@ -258,12 +271,14 @@ pub async fn update_partial(mut req: Request, env: &Env, uuid: &str) -> Result<R
 }
 
 /// Delete the selected ciphers, their links and their stored files.
-async fn delete_ciphers(ids: &str, user_uuid: &str, env: &Env, d1: &D1Database) -> Result<()> {
+async fn delete_ciphers(ids: &str, user_uuid: &str, env: &Env, d1: &D1Database, actor: &Actor) -> Result<()> {
     let params = [db::val(ids), db::val(user_uuid)];
     let found: Vec<Id> =
         db::query_all(d1, &format!("SELECT uuid AS id FROM ciphers WHERE {}", selected(Level::Delete)), &params)
             .await?;
     let found = json!(found.into_iter().map(|f| f.id).collect::<Vec<_>>()).to_string();
+
+    actor.ciphers(d1, events::CIPHER_DELETED, &found).await;
 
     let files: Vec<AttachmentRow> = db::query_all(
         d1,
@@ -289,31 +304,36 @@ async fn delete_ciphers(ids: &str, user_uuid: &str, env: &Env, d1: &D1Database) 
 /// DELETE /api/ciphers/:uuid
 pub async fn delete(req: Request, env: &Env, uuid: &str) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
+    let actor = Actor::new(&req, env, &claims.sub);
     let cipher = accessible_cipher(uuid, &claims.sub, Level::Delete, &d1).await?;
     changed(env, &claims, &cipher, UpdateType::SyncLoginDelete).await;
-    delete_ciphers(&json!([uuid]).to_string(), &claims.sub, env, &d1).await?;
+    delete_ciphers(&json!([uuid]).to_string(), &claims.sub, env, &d1, &actor).await?;
     empty()
 }
 
 /// DELETE /api/ciphers (bulk permanent delete)
 pub async fn delete_selected(mut req: Request, env: &Env) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
+    let actor = Actor::new(&req, env, &claims.sub);
     let ids = selected_ids(&body(&mut req).await?)?;
-    delete_ciphers(&ids, &claims.sub, env, &d1).await?;
+    delete_ciphers(&ids, &claims.sub, env, &d1, &actor).await?;
     empty()
 }
 
 /// PUT /api/ciphers/:uuid/delete (move to trash)
 pub async fn soft_delete(req: Request, env: &Env, uuid: &str) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
+    let actor = Actor::new(&req, env, &claims.sub);
     accessible_cipher(uuid, &claims.sub, Level::Delete, &d1).await?;
     Cipher::soft_delete(uuid, &d1).await?;
+    actor.ciphers(&d1, events::CIPHER_SOFT_DELETED, &json!([uuid]).to_string()).await;
     empty()
 }
 
 /// PUT /api/ciphers/delete (bulk move to trash)
 pub async fn soft_delete_selected(mut req: Request, env: &Env) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
+    let actor = Actor::new(&req, env, &claims.sub);
     let ids = selected_ids(&body(&mut req).await?)?;
     db::execute(
         &d1,
@@ -321,14 +341,17 @@ pub async fn soft_delete_selected(mut req: Request, env: &Env) -> Result<Respons
         &[db::val(&ids), db::val(&claims.sub), db::val(&util::now_utc())],
     )
     .await?;
+    actor.ciphers(&d1, events::CIPHER_SOFT_DELETED, &ids).await;
     empty()
 }
 
 /// PUT /api/ciphers/:uuid/restore
 pub async fn restore(req: Request, env: &Env, uuid: &str) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
+    let actor = Actor::new(&req, env, &claims.sub);
     accessible_cipher(uuid, &claims.sub, Level::Delete, &d1).await?;
     Cipher::restore(uuid, &d1).await?;
+    actor.ciphers(&d1, events::CIPHER_RESTORED, &json!([uuid]).to_string()).await;
     respond(&cipher_json(uuid, &claims.sub, env, &d1).await?)
 }
 
@@ -347,6 +370,7 @@ async fn selected_views(ids: &str, user_uuid: &str, env: &Env, d1: &D1Database) 
 /// PUT /api/ciphers/restore (bulk restore from trash)
 pub async fn restore_selected(mut req: Request, env: &Env) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
+    let actor = Actor::new(&req, env, &claims.sub);
     let ids = selected_ids(&body(&mut req).await?)?;
     db::execute(
         &d1,
@@ -354,6 +378,7 @@ pub async fn restore_selected(mut req: Request, env: &Env) -> Result<Response> {
         &[db::val(&ids), db::val(&claims.sub), db::val(&util::now_utc())],
     )
     .await?;
+    actor.ciphers(&d1, events::CIPHER_RESTORED, &ids).await;
     selected_views(&ids, &claims.sub, env, &d1).await
 }
 
@@ -453,15 +478,18 @@ async fn share_ciphers(
 /// PUT/POST /api/ciphers/:uuid/share
 pub async fn share(mut req: Request, env: &Env, uuid: &str) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
+    let actor = Actor::new(&req, env, &claims.sub);
     let data = body(&mut req).await?;
     let items = [(uuid.to_string(), &data["cipher"])];
     share_ciphers(&claims, &items, &strings(&data["collectionIds"]), &d1).await?;
+    actor.ciphers(&d1, events::CIPHER_SHARED, &json!([uuid]).to_string()).await;
     respond(&cipher_json(uuid, &claims.sub, env, &d1).await?)
 }
 
 /// PUT /api/ciphers/share (bulk)
 pub async fn share_selected(mut req: Request, env: &Env) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
+    let actor = Actor::new(&req, env, &claims.sub);
     let data = body(&mut req).await?;
     let items = data["ciphers"]
         .as_array()
@@ -474,12 +502,14 @@ pub async fn share_selected(mut req: Request, env: &Env) -> Result<Response> {
         .collect::<Result<Vec<_>>>()?;
     share_ciphers(&claims, &items, &strings(&data["collectionIds"]), &d1).await?;
     let ids = json!(items.iter().map(|(id, _)| id).collect::<Vec<_>>()).to_string();
+    actor.ciphers(&d1, events::CIPHER_SHARED, &ids).await;
     selected_views(&ids, &claims.sub, env, &d1).await
 }
 
 /// PUT/POST /api/ciphers/:uuid/collections (and the `_v2` and `-admin` variants)
 pub async fn set_collections(mut req: Request, env: &Env, uuid: &str, v2: bool) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
+    let actor = Actor::new(&req, env, &claims.sub);
     let cipher = accessible_cipher(uuid, &claims.sub, Level::Write, &d1).await?;
     let org = cipher.organization_uuid.as_deref().ok_or_else(|| Error::bad_request("Not an organization item"))?;
     let data = body(&mut req).await?;
@@ -510,6 +540,8 @@ pub async fn set_collections(mut req: Request, env: &Env, uuid: &str, v2: bool) 
         ],
     )
     .await?;
+
+    actor.ciphers(&d1, events::CIPHER_COLLECTIONS, &json!([uuid]).to_string()).await;
 
     let view = cipher_json(uuid, &claims.sub, env, &d1).await?;
     if v2 {
@@ -544,6 +576,7 @@ pub async fn move_selected(mut req: Request, env: &Env) -> Result<Response> {
 /// POST /api/ciphers/import
 pub async fn import(mut req: Request, env: &Env) -> Result<Response> {
     let (claims, d1) = session(&req, env)?;
+    forbid_personal(&claims.sub, &d1).await?;
     let data = body(&mut req).await?;
     let now = util::now_utc();
     let mut statements = Vec::new();
@@ -621,7 +654,7 @@ pub async fn purge(mut req: Request, env: &Env) -> Result<Response> {
         }
     };
     let ids = json!(ids.into_iter().map(|i| i.id).collect::<Vec<_>>()).to_string();
-    delete_ciphers(&ids, &claims.sub, env, &d1).await?;
+    delete_ciphers(&ids, &claims.sub, env, &d1, &Actor::new(&req, env, &claims.sub)).await?;
     empty()
 }
 

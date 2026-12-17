@@ -25,9 +25,13 @@ pub async fn sync(req: Request, env: &Env) -> Result<Response> {
     let mut org_list = Vec::new();
     for m in &memberships {
         if let Some(org) = Organization::find_by_uuid(&m.org_uuid, &d1).await? {
-            org_list.push(org.to_json(m));
+            let mut json = org.to_json(m);
+            json["useEvents"] = Value::Bool(crate::api::events::enabled(env));
+            org_list.push(json);
         }
     }
+
+    let policies = crate::api::policies::for_user(&user.uuid, &d1).await?;
 
     let views = crate::api::vault::Views::load(&user.uuid, None, &d1).await?;
     let cipher_list = ciphers.iter().map(|c| views.json(c, env)).collect::<Result<Vec<_>>>()?;
@@ -50,7 +54,7 @@ pub async fn sync(req: Request, env: &Env) -> Result<Response> {
             "globalEquivalentDomains": [],
             "object": "domains"
         },
-        "policies": [],
+        "policies": policies,
         "sends": sends.iter().map(|s| s.to_json()).collect::<Vec<_>>(),
         "userDecryption": {
             "masterPasswordUnlock": user.master_password_unlock_json(),

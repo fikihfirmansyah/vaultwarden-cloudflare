@@ -120,6 +120,7 @@ pub async fn update(mut req: Request, env: &Env, send_id: &str) -> Result<Respon
     }
 
     let body: Value = req.json().await.map_err(|e| Error::bad_request(e.to_string()))?;
+    crate::api::policies::check_send(&claims.sub, &body, &d1).await?;
     update_send_from_data(&mut send, &body)?;
     send.revision_date = util::now_utc();
     send.save(&d1).await?;
@@ -349,6 +350,7 @@ fn ensure_file_available(send: &Send) -> Result<()> {
 }
 
 async fn create_send_from_data(user_uuid: &str, data: &Value, d1: &worker::D1Database) -> Result<Send> {
+    crate::api::policies::check_send(user_uuid, data, d1).await?;
     let atype = data["type"].as_i64().ok_or_else(|| Error::bad_request("type required"))? as i32;
     let name = data["name"].as_str().ok_or_else(|| Error::bad_request("name required"))?;
     let key = data["key"].as_str().ok_or_else(|| Error::bad_request("key required"))?;

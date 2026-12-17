@@ -1,14 +1,18 @@
-//! Who may see and change what, following upstream Vaultwarden (without groups).
+//! Who may see and change what, following upstream Vaultwarden.
 //!
-//! Full access to an organization: a confirmed owner or admin, or `access_all`.
-//! Everyone else reaches an organization cipher only through `users_collections`
-//! rows of collections that contain it.
+//! Full access to an organization (view `org_full_access`): a confirmed owner or admin, or
+//! `access_all` on the member or one of their groups. Everyone else reaches an organization cipher
+//! only through a collection assigned to them or to their group (view `effective_collections`).
 
 use serde::Deserialize;
 use worker::D1Database;
 
 use crate::db;
 use crate::error::Result;
+
+/// Condition on a row `uo` of users_organizations: this member sees everything.
+pub const FULL_ACCESS: &str = "EXISTS (SELECT 1 FROM org_full_access f \
+     WHERE f.user_uuid = uo.user_uuid AND f.org_uuid = uo.org_uuid)";
 
 #[derive(Clone, Copy)]
 pub enum Level {
@@ -26,9 +30,8 @@ pub fn cipher_filter(user: &str, level: Level) -> String {
     };
     format!(
         "(user_uuid = {user} \
-         OR organization_uuid IN (SELECT org_uuid FROM users_organizations \
-             WHERE user_uuid = {user} AND status = 2 AND (atype IN (0, 1) OR access_all = 1)) \
-         OR uuid IN (SELECT cc.cipher_uuid FROM users_collections uc \
+         OR organization_uuid IN (SELECT org_uuid FROM org_full_access WHERE user_uuid = {user}) \
+         OR uuid IN (SELECT cc.cipher_uuid FROM effective_collections uc \
              JOIN collections col ON col.uuid = uc.collection_uuid \
              JOIN users_organizations uo ON uo.org_uuid = col.org_uuid AND uo.user_uuid = uc.user_uuid \
              JOIN ciphers_collections cc ON cc.collection_uuid = col.uuid \
@@ -78,7 +81,7 @@ impl CollectionAccess {
 /// All collections of the user's organizations (or of one), with the user's rights.
 /// Filter on `assigned` before showing them to an ordinary member.
 pub async fn collections(user_uuid: &str, org_uuid: Option<&str>, d1: &D1Database) -> Result<Vec<CollectionAccess>> {
-    const FULL: &str = "(uo.atype IN (0, 1) OR uo.access_all = 1)";
+    const FULL: &str = FULL_ACCESS;
     db::query_all(
         d1,
         &format!(
@@ -89,7 +92,7 @@ pub async fn collections(user_uuid: &str, org_uuid: Option<&str>, d1: &D1Databas
                 CASE WHEN {FULL} OR uc.user_uuid IS NOT NULL THEN 1 ELSE 0 END AS assigned
              FROM collections c
              JOIN users_organizations uo ON uo.org_uuid = c.org_uuid AND uo.user_uuid = ?1 AND uo.status = 2
-             LEFT JOIN users_collections uc ON uc.collection_uuid = c.uuid AND uc.user_uuid = ?1
+             LEFT JOIN effective_collections uc ON uc.collection_uuid = c.uuid AND uc.user_uuid = ?1
              WHERE ?2 IS NULL OR c.org_uuid = ?2"
         ),
         &[db::val(user_uuid), db::val_opt(&org_uuid.map(str::to_string))],
