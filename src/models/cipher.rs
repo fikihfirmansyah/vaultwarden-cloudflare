@@ -64,7 +64,6 @@ impl Cipher {
             "name": self.name,
             "notes": self.notes,
             "fields": fields,
-            "data": data,
             "favorite": favorite,
             "passwordHistory": password_history,
             "key": self.akey,
@@ -77,6 +76,7 @@ impl Cipher {
             "collectionIds": [],
             "edit": true,
             "viewPassword": true,
+            "permissions": {"delete": true, "restore": true},
             "object": "cipherDetails",
         });
 
@@ -89,7 +89,7 @@ impl Cipher {
             5 => "sshKey",
             _ => "unknown",
         };
-        json[type_key] = data.clone();
+        json[type_key] = type_data(self.atype, data);
 
         json
     }
@@ -225,4 +225,31 @@ impl Favorite {
             .await
         }
     }
+}
+
+/// The per-type object, with the fixups upstream applies because the mobile and desktop apps
+/// reject the whole sync over one malformed item.
+fn type_data(atype: i32, data: Value) -> Value {
+    let mut data = if data.is_object() {
+        data
+    } else {
+        serde_json::json!({})
+    };
+    if atype == 1 {
+        // Some clients read the first address from `uri`.
+        let mut first = Value::Null;
+        if let Some(uris) = data["uris"].as_array_mut() {
+            for uri in uris.iter_mut() {
+                if let Some(text) = uri["match"].as_str() {
+                    uri["match"] = text.parse::<u8>().map_or(Value::Null, Value::from);
+                }
+            }
+            first = uris.first().map_or(Value::Null, |u| u["uri"].clone());
+        }
+        data["uri"] = first;
+    }
+    if atype == 2 && !data["type"].is_number() {
+        data = serde_json::json!({"type": 0});
+    }
+    data
 }

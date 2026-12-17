@@ -66,6 +66,12 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         _ => check_session(&req, &env, path).await,
     };
 
+    let changer = vault_changer(&req, &env, path, &method);
+    // Organization changes are marked first as well, to reach members who are about to be removed.
+    if let (Some(user), true, true) = (&changer, allowed.is_ok(), path.starts_with("/api/organizations/")) {
+        mark_changed(&env, user).await;
+    }
+
     let result = match allowed {
         Ok(()) => route(req, &env, &path, method, &url).await,
         Err(e) => Err(e),
@@ -78,6 +84,10 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
 
     add_cors_headers(&mut resp, &env);
 
+    if let Some(user) = changer.filter(|_| resp.status_code() < 400) {
+        mark_changed(&env, &user).await;
+    }
+
     if admin_guess && resp.status_code() < 400 {
         if let Ok(d1) = env.d1("DB") {
             rate_limit::clear(&d1, &admin_key).await;
@@ -85,6 +95,28 @@ async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     }
 
     Ok(resp)
+}
+
+/// The user behind a request that may change what clients sync.
+fn vault_changer(req: &Request, env: &Env, path: &str, method: &Method) -> Option<String> {
+    let writes = matches!(method, Method::Post | Method::Put | Method::Delete | Method::Patch);
+    let unrelated = ["/api/devices/", "/api/auth-requests", "/api/two-factor", "/api/collect"];
+    if !writes || !path.starts_with("/api/") || unrelated.iter().any(|p| path.starts_with(p)) {
+        return None;
+    }
+    let domain = env.var("DOMAIN").map(|v| v.to_string()).unwrap_or_default();
+    auth::get_auth_user(req, &domain, env).ok().map(|claims| claims.sub)
+}
+
+/// Move the revision date of the user and everyone sharing an organization with them.
+/// Clients only sync when it is newer than their last sync.
+async fn mark_changed(env: &Env, user_uuid: &str) {
+    if let Ok(d1) = env.d1("DB") {
+        let sql = "UPDATE users SET updated_at = ?1 WHERE uuid = ?2 OR uuid IN
+             (SELECT other.user_uuid FROM users_organizations mine
+              JOIN users_organizations other ON other.org_uuid = mine.org_uuid WHERE mine.user_uuid = ?2)";
+        let _ = db::execute(&d1, sql, &[db::val(&util::now_utc()), db::val(user_uuid)]).await;
+    }
 }
 
 /// Reject login tokens whose user is gone, disabled, or has rotated the security stamp.
